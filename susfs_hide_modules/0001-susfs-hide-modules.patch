@@ -12,7 +12,7 @@ new file mode 100644
 index 000000000..0000000
 --- /dev/null
 +++ b/fs/oplus_mem_zone.c
-@@ -0,0 +1,946 @@
+@@ -0,0 +1,966 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * oplus_mem_zone.c - 按名字把指定内核模块从 /proc/modules 与 /proc/kallsyms 里抹掉
@@ -226,27 +226,47 @@ index 000000000..0000000
 +static DECLARE_DELAYED_WORK(susfs_ctl_dentry_dw, susfs_ctl_dentry_work);
 +static int susfs_ctl_dentry_rounds;
 +
-+static void susfs_ctl_dentry_work(struct work_struct *w)
++/*
++ * 两个控制节点都要处理：
++ *   /proc/oplus_mem_zone      —— 模块名单 + puid 过滤（伪装成厂商节点名）
++ *   /proc/susfs_hide_mounts   —— 挂载前缀（管理器要这个名字才认能力，
++ *                                所以只能用它，靠 STRICT 位对非 root 抹掉存在性）
++ */
++static const char *const susfs_ctl_nodes[] = {
++	"/proc/oplus_mem_zone",
++	"/proc/susfs_hide_mounts",
++};
++
++static void susfs_ctl_mark_one(const char *path)
 +{
 +	struct path p;
++	struct inode *inode;
 +
-+	if (!kern_path("/proc/oplus_mem_zone", 0, &p)) {
-+		struct inode *inode = d_backing_inode(p.dentry);
++	if (kern_path(path, 0, &p))
++		return;
 +
-+		/*
-+		 * 控制节点自身的 STRICT 位在这里补打：
-+		 * late_initcall 时 /proc 还没挂上，kern_path 拿不到路径，
-+		 * 所以 init 里那一次基本都会失败；这个 work 跑在用户态
-+		 * 挂好 /proc 之后（首次 10s，共 6 轮，每轮 2s），才是可靠时机。
-+		 */
-+		if (inode && inode->i_mapping &&
-+		    !test_bit(AS_FLAGS_SUS_PATH_STRICT, &inode->i_mapping->flags)) {
-+			set_bit(AS_FLAGS_SUS_PATH_STRICT, &inode->i_mapping->flags);
-+			susfs_hold_inode(inode);
-+		}
-+		d_invalidate(p.dentry);
-+		path_put(&p);
++	inode = d_backing_inode(p.dentry);
++	/*
++	 * STRICT 位在这里补打：late_initcall 时 /proc 还没挂上，kern_path
++	 * 拿不到路径，所以 init 里那一次基本都会失败；这个 work 跑在用户态
++	 * 挂好 /proc 之后（写后 0.5s 起，共 6 轮，每轮 2s），才是可靠时机。
++	 * 效果：非 root 的 lookup/stat/open 全部 -ENOENT，root 不受影响。
++	 */
++	if (inode && inode->i_mapping &&
++	    !test_bit(AS_FLAGS_SUS_PATH_STRICT, &inode->i_mapping->flags)) {
++		set_bit(AS_FLAGS_SUS_PATH_STRICT, &inode->i_mapping->flags);
++		susfs_hold_inode(inode);
 +	}
++	d_invalidate(p.dentry);
++	path_put(&p);
++}
++
++static void susfs_ctl_dentry_work(struct work_struct *w)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(susfs_ctl_nodes); i++)
++		susfs_ctl_mark_one(susfs_ctl_nodes[i]);
 +
 +	if (++susfs_ctl_dentry_rounds < 6)
 +		schedule_delayed_work(&susfs_ctl_dentry_dw, 2 * HZ);
