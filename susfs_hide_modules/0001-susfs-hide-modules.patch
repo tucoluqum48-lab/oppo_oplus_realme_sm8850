@@ -12,7 +12,7 @@ new file mode 100644
 index 000000000..0000000
 --- /dev/null
 +++ b/fs/oplus_mem_zone.c
-@@ -0,0 +1,715 @@
+@@ -0,0 +1,733 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * oplus_mem_zone.c - 按名字把指定内核模块从 /proc/modules 与 /proc/kallsyms 里抹掉
@@ -718,8 +718,26 @@ index 000000000..0000000
 +
 +static int __init oplus_mem_zone_init(void)
 +{
-+	if (!proc_create("oplus_mem_zone", 0600, NULL, &susfs_hide_proc_ops))
++	struct path p;
++
++	if (!proc_create("oplus_mem_zone", 0444, NULL, &susfs_hide_proc_ops)) {
 +		pr_warn("oplus_mem_zone: /proc node not created\n");
++	} else if (!kern_path("/proc/oplus_mem_zone", LOOKUP_FOLLOW, &p)) {
++		/*
++		 * 给控制节点自己也打上 STRICT 位：
++		 *   - 非 root：lookup/stat/open 全部 -ENOENT（像节点根本不存在）
++		 *   - root  ：不受影响（susfs_is_inode_sus_path 里要求 current_uid() != 0）
++		 * 节点名本身已伪装成厂商风格（/proc/oplus_mem 的兄弟），
++		 * 这里再把"存在性"抹掉，避免精确路径探测发现残留。
++		 */
++		struct inode *inode = d_backing_inode(p.dentry);
++
++		if (inode && inode->i_mapping) {
++			set_bit(AS_FLAGS_SUS_PATH_STRICT, &inode->i_mapping->flags);
++			susfs_hold_inode(inode);
++		}
++		path_put(&p);
++	}
 +	/* 开机后模块才 insmod，这里补几轮 /sys/module 规则 */
 +	schedule_delayed_work(&susfs_hide_sysfs_dw, 10 * HZ);
 +	return 0;
