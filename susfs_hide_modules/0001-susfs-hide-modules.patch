@@ -12,7 +12,7 @@ new file mode 100644
 index 000000000..0000000
 --- /dev/null
 +++ b/fs/oplus_mem_zone.c
-@@ -0,0 +1,979 @@
+@@ -0,0 +1,980 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * oplus_mem_zone.c - 按名字把指定内核模块从 /proc/modules 与 /proc/kallsyms 里抹掉
@@ -47,7 +47,8 @@ index 000000000..0000000
 +#include <linux/atomic.h>
 +#include <linux/fs.h>		/* set_bit + inode->i_mapping */
 +#include <linux/namei.h>	/* kern_path */
-+#include <linux/mount.h>	/* real_mount / d_path */
++#include <linux/mount.h>	/* struct vfsmount / d_path */
++#include "mount.h"		/* fs 私有：real_mount() / struct mount */
 +#include <linux/workqueue.h>	/* 延迟同步 /sys/module 规则 */
 +#include <linux/dcache.h>	/* d_invalidate */
 +#include <linux/vmalloc.h>	/* vmalloc/vfree */
