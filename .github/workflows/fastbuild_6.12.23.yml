@@ -385,6 +385,53 @@ jobs:
           echo "未检测到 KernelSU 目录，跳过"
           fi
 
+      - name: 挂载前缀隐藏（hide_mount_prefix 能力）
+        if: inputs.susfs_enable
+        run: |
+          echo "在 /proc/self/{mounts,mountinfo,mountstats} 输出层按前缀过滤挂载（仅非 root）…"
+          cd kernel_workspace/common
+          F=fs/proc_namespace.c
+          [ -f "$F" ] || { echo "缺少 $F，跳过"; exit 0; }
+          python3 - "$F" <<'PYPFX'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+
+          MARK = '[hide-mount-prefix]'
+          CALL = (
+              "\t/* [hide-mount-prefix] 按前缀隐藏挂载（仅非 root；表为空时零开销） */\n"
+              "\tif (susfs_mount_prefix_should_hide(mnt))\n"
+              "\t\treturn 0;\n"
+          )
+          FUNCS = [
+              'static int susfs_show_mountinfo(struct seq_file *m, struct vfsmount *mnt)',
+              'static int show_mountinfo(struct seq_file *m, struct vfsmount *mnt)',
+              'static int susfs_show_vfsmnt(struct seq_file *m, struct vfsmount *mnt)',
+              'static int show_vfsmnt(struct seq_file *m, struct vfsmount *mnt)',
+              'static int susfs_show_vfsstat(struct seq_file *m, struct vfsmount *mnt)',
+              'static int show_vfsstat(struct seq_file *m, struct vfsmount *mnt)',
+          ]
+          if MARK in s:
+              print('已存在前缀过滤代码，跳过')
+          else:
+              hit = 0
+              for sig in FUNCS:
+                  a = sig + '\n{\n'
+                  if a in s:
+                      s = s.replace(a, a + CALL, 1)
+                      hit += 1
+                      print('已插入 ' + sig.split('(')[0].split()[-1])
+              if hit == 0:
+                  print('未找到任何 show_* 锚点（SUSFS 未打？）')
+              if 'linux/oplus_mem_zone.h' not in s:
+                  s = s.replace('#include <linux/fs_struct.h>',
+                                '#include <linux/fs_struct.h>\n#include <linux/oplus_mem_zone.h>', 1)
+              open(p, 'w', encoding='utf-8').write(s)
+          PYPFX
+          grep -c 'hide-mount-prefix' "$F" | sed 's/^/  前缀过滤点数量: /'
+          grep -q 'linux/oplus_mem_zone.h' "$F" && echo "  头文件已包含" || echo "  ! 缺头文件包含"
+
+
       - name: 应用 hide_modules 补丁
         if: inputs.susfs_enable
         run: |
