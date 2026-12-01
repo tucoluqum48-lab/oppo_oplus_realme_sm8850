@@ -12,7 +12,7 @@ new file mode 100644
 index 000000000..0000000
 --- /dev/null
 +++ b/fs/oplus_mem_zone.c
-@@ -0,0 +1,733 @@
+@@ -0,0 +1,746 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * oplus_mem_zone.c - 按名字把指定内核模块从 /proc/modules 与 /proc/kallsyms 里抹掉
@@ -230,6 +230,19 @@ index 000000000..0000000
 +	struct path p;
 +
 +	if (!kern_path("/proc/oplus_mem_zone", 0, &p)) {
++		struct inode *inode = d_backing_inode(p.dentry);
++
++		/*
++		 * 控制节点自身的 STRICT 位在这里补打：
++		 * late_initcall 时 /proc 还没挂上，kern_path 拿不到路径，
++		 * 所以 init 里那一次基本都会失败；这个 work 跑在用户态
++		 * 挂好 /proc 之后（首次 10s，共 6 轮，每轮 2s），才是可靠时机。
++		 */
++		if (inode && inode->i_mapping &&
++		    !test_bit(AS_FLAGS_SUS_PATH_STRICT, &inode->i_mapping->flags)) {
++			set_bit(AS_FLAGS_SUS_PATH_STRICT, &inode->i_mapping->flags);
++			susfs_hold_inode(inode);
++		}
 +		d_invalidate(p.dentry);
 +		path_put(&p);
 +	}
