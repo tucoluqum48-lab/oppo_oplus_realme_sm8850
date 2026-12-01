@@ -12,7 +12,7 @@ new file mode 100644
 index 000000000..0000000
 --- /dev/null
 +++ b/fs/oplus_mem_zone.c
-@@ -0,0 +1,980 @@
+@@ -0,0 +1,958 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * oplus_mem_zone.c - 按名字把指定内核模块从 /proc/modules 与 /proc/kallsyms 里抹掉
@@ -240,26 +240,20 @@ index 000000000..0000000
 +	"/proc/susfs_hide_mounts",
 +};
 +
++/*
++ * 控制节点的可见性完全由 susfs_proc_name_hidden() 负责：
++ * procfs 的 readdir / lookup 走 proc_dir_entry 链表，与 inode flags 无关，
++ * 所以这里不需要（也不能靠）STRICT 位。只做 dentry 失效：
++ * 开机脚本写入时 dentry 可能已被缓存，缓存命中会绕过 proc_lookup 的名字过滤，
++ * 失效几轮后非 root 的 lookup 才会重新走过滤，得到 ENOENT。
++ */
 +static void susfs_ctl_mark_one(const char *path)
 +{
 +	struct path p;
-+	struct inode *inode;
 +
 +	if (kern_path(path, 0, &p))
 +		return;
 +
-+	inode = d_backing_inode(p.dentry);
-+	/*
-+	 * STRICT 位在这里补打：late_initcall 时 /proc 还没挂上，kern_path
-+	 * 拿不到路径，所以 init 里那一次基本都会失败；这个 work 跑在用户态
-+	 * 挂好 /proc 之后（写后 0.5s 起，共 6 轮，每轮 2s），才是可靠时机。
-+	 * 效果：非 root 的 lookup/stat/open 全部 -ENOENT，root 不受影响。
-+	 */
-+	if (inode && inode->i_mapping &&
-+	    !test_bit(AS_FLAGS_SUS_PATH_STRICT, &inode->i_mapping->flags)) {
-+		set_bit(AS_FLAGS_SUS_PATH_STRICT, &inode->i_mapping->flags);
-+		susfs_hold_inode(inode);
-+	}
 +	d_invalidate(p.dentry);
 +	path_put(&p);
 +}
@@ -962,26 +956,10 @@ index 000000000..0000000
 +
 +static int __init oplus_mem_zone_init(void)
 +{
-+	struct path p;
-+
 +	if (!proc_create("oplus_mem_zone", 0444, NULL, &susfs_hide_proc_ops)) {
 +		pr_warn("oplus_mem_zone: /proc node not created\n");
-+	} else if (!kern_path("/proc/oplus_mem_zone", LOOKUP_FOLLOW, &p)) {
-+		/*
-+		 * 给控制节点自己也打上 STRICT 位：
-+		 *   - 非 root：lookup/stat/open 全部 -ENOENT（像节点根本不存在）
-+		 *   - root  ：不受影响（susfs_is_inode_sus_path 里要求 current_uid() != 0）
-+		 * 节点名本身已伪装成厂商风格（/proc/oplus_mem 的兄弟），
-+		 * 这里再把"存在性"抹掉，避免精确路径探测发现残留。
-+		 */
-+		struct inode *inode = d_backing_inode(p.dentry);
-+
-+		if (inode && inode->i_mapping) {
-+			set_bit(AS_FLAGS_SUS_PATH_STRICT, &inode->i_mapping->flags);
-+			susfs_hold_inode(inode);
-+		}
-+		path_put(&p);
 +	}
++	/* 节点可见性交给 susfs_proc_name_hidden()，这里不再碰 inode flags */
 +	/* 挂载前缀节点：名字用真名，管理器据此判定 hide_mount_prefix 可用 */
 +	if (!proc_create("susfs_hide_mounts", 0444, NULL, &susfs_hide_mounts_ops))
 +		pr_warn("susfs_hide_mounts: /proc node not created\n");
