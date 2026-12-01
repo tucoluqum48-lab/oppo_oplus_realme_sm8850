@@ -340,7 +340,7 @@ index 000000000..0000000
 + * 供 fs/proc_namespace.c 的 show_* 调用：命中前缀则返回 true（调用方 return 0 跳过）。
 + * root 不受影响；表为空时零开销（只读一个 atomic）。
 + */
-+bool susfs_mount_prefix_should_hide(const struct vfsmount *mnt)
++bool susfs_mount_prefix_should_hide(struct vfsmount *mnt)
 +{
 +	struct mount *r;
 +	struct path path;
@@ -363,7 +363,7 @@ index 000000000..0000000
 +	if (!buf)
 +		return false;
 +
-+	path.mnt = r->mnt_parent->mnt;
++	path.mnt = &r->mnt_parent->mnt;
 +	path.dentry = r->mnt_mountpoint;
 +	p = d_path(&path, buf, PAGE_SIZE);
 +	if (!IS_ERR(p)) {
@@ -1007,7 +1007,7 @@ index 000000000..0000000
 +bool susfs_proc_name_hidden(const char *name, unsigned int len);
 +
 +/* 挂载前缀隐藏：fs/proc_namespace.c 的 show_* 调用 */
-+bool susfs_mount_prefix_should_hide(const struct vfsmount *mnt);
++bool susfs_mount_prefix_should_hide(struct vfsmount *mnt);
 +
 +#else
 +static inline bool susfs_hide_module_name(const char *name)
@@ -1036,7 +1036,7 @@ index 000000000..0000000
 +	return false;
 +}
 +
-+static inline bool susfs_mount_prefix_should_hide(const struct vfsmount *mnt)
++static inline bool susfs_mount_prefix_should_hide(struct vfsmount *mnt)
 +{
 +	return false;
 +}
