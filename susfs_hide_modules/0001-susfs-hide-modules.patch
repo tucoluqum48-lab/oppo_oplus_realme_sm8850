@@ -12,7 +12,7 @@ new file mode 100644
 index 000000000..0000000
 --- /dev/null
 +++ b/fs/oplus_mem_zone.c
-@@ -0,0 +1,746 @@
+@@ -0,0 +1,946 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * oplus_mem_zone.c - 按名字把指定内核模块从 /proc/modules 与 /proc/kallsyms 里抹掉
@@ -46,6 +46,7 @@ index 000000000..0000000
 +#include <linux/atomic.h>
 +#include <linux/fs.h>		/* set_bit + inode->i_mapping */
 +#include <linux/namei.h>	/* kern_path */
++#include <linux/mount.h>	/* real_mount / d_path */
 +#include <linux/workqueue.h>	/* 延迟同步 /sys/module 规则 */
 +#include <linux/dcache.h>	/* d_invalidate */
 +#include <linux/vmalloc.h>	/* vmalloc/vfree */
@@ -250,6 +251,202 @@ index 000000000..0000000
 +	if (++susfs_ctl_dentry_rounds < 6)
 +		schedule_delayed_work(&susfs_ctl_dentry_dw, 2 * HZ);
 +}
++
++/* ---------------- 挂载前缀隐藏（等价 SUSFS hide_mount_prefix） ---------------- */
++/*
++ * 目的：按"挂载点绝对路径前缀"把挂载条目从 /proc/self/mounts、mountinfo、
++ *       mountstats 的输出里跳过（仅非 root）。
++ * 与已有的 dex2oat 硬编码过滤并存：那个是编译期兜底，这个是可配置的通用能力。
++ * 控制节点：/proc/susfs_hide_mounts（名字用真名，管理器据此判定能力可用）
++ *   写 "add <前缀>" / "del <前缀>" / "clear"，读则列出当前前缀。
++ */
++#define SUSFS_HIDE_PREFIX_MAX	16
++#define SUSFS_HIDE_PREFIX_LEN	192
++
++static char susfs_hidden_prefix[SUSFS_HIDE_PREFIX_MAX][SUSFS_HIDE_PREFIX_LEN];
++static int susfs_hidden_prefix_nr;
++static DEFINE_SPINLOCK(susfs_prefix_lock);
++static atomic_t susfs_n_prefix_skipped = ATOMIC_INIT(0);
++
++static void susfs_hide_prefix_add(const char *pfx)
++{
++	unsigned long flags;
++	int i;
++
++	if (!pfx || !pfx[0] || strlen(pfx) >= SUSFS_HIDE_PREFIX_LEN)
++		return;
++	spin_lock_irqsave(&susfs_prefix_lock, flags);
++	for (i = 0; i < susfs_hidden_prefix_nr; i++) {
++		if (!strcmp(susfs_hidden_prefix[i], pfx)) {
++			spin_unlock_irqrestore(&susfs_prefix_lock, flags);
++			return;
++		}
++	}
++	if (susfs_hidden_prefix_nr < SUSFS_HIDE_PREFIX_MAX) {
++		strscpy(susfs_hidden_prefix[susfs_hidden_prefix_nr], pfx,
++			SUSFS_HIDE_PREFIX_LEN);
++		susfs_hidden_prefix_nr++;
++	}
++	spin_unlock_irqrestore(&susfs_prefix_lock, flags);
++}
++
++static void susfs_hide_prefix_del(const char *pfx)
++{
++	unsigned long flags;
++	int i;
++
++	if (!pfx || !pfx[0])
++		return;
++	spin_lock_irqsave(&susfs_prefix_lock, flags);
++	for (i = 0; i < susfs_hidden_prefix_nr; i++) {
++		if (!strcmp(susfs_hidden_prefix[i], pfx)) {
++			memmove(susfs_hidden_prefix[i], susfs_hidden_prefix[i + 1],
++				sizeof(susfs_hidden_prefix[0]) *
++				(susfs_hidden_prefix_nr - i - 1));
++			susfs_hidden_prefix_nr--;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&susfs_prefix_lock, flags);
++}
++
++static void susfs_hide_prefix_clear(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&susfs_prefix_lock, flags);
++	susfs_hidden_prefix_nr = 0;
++	spin_unlock_irqrestore(&susfs_prefix_lock, flags);
++}
++
++/*
++ * 供 fs/proc_namespace.c 的 show_* 调用：命中前缀则返回 true（调用方 return 0 跳过）。
++ * root 不受影响；表为空时零开销（只读一个 atomic）。
++ */
++bool susfs_mount_prefix_should_hide(const struct vfsmount *mnt)
++{
++	struct mount *r;
++	struct path path;
++	char *buf, *p;
++	char tab[SUSFS_HIDE_PREFIX_MAX][SUSFS_HIDE_PREFIX_LEN];
++	unsigned long flags;
++	int i, nr;
++	bool hit = false;
++
++	if (!READ_ONCE(susfs_hidden_prefix_nr) || !mnt)
++		return false;
++	if (current_uid().val == 0)
++		return false;
++
++	r = real_mount(mnt);
++	if (!r || !r->mnt_parent || !r->mnt_mountpoint)
++		return false;
++
++	buf = (char *)__get_free_page(GFP_KERNEL);
++	if (!buf)
++		return false;
++
++	path.mnt = r->mnt_parent->mnt;
++	path.dentry = r->mnt_mountpoint;
++	p = d_path(&path, buf, PAGE_SIZE);
++	if (!IS_ERR(p)) {
++		spin_lock_irqsave(&susfs_prefix_lock, flags);
++		nr = susfs_hidden_prefix_nr;
++		if (nr > SUSFS_HIDE_PREFIX_MAX)
++			nr = SUSFS_HIDE_PREFIX_MAX;
++		memcpy(tab, susfs_hidden_prefix, sizeof(tab[0]) * nr);
++		spin_unlock_irqrestore(&susfs_prefix_lock, flags);
++
++		for (i = 0; i < nr; i++) {
++			if (tab[i][0] && !strncmp(p, tab[i], strlen(tab[i]))) {
++				hit = true;
++				break;
++			}
++		}
++		if (hit)
++			atomic_inc(&susfs_n_prefix_skipped);
++	}
++	free_page((unsigned long)buf);
++	return hit;
++}
++EXPORT_SYMBOL_GPL(susfs_mount_prefix_should_hide);
++
++/* ---------------- /proc/susfs_hide_mounts 控制节点 ---------------- */
++static int susfs_hide_mounts_show(struct seq_file *m, void *v)
++{
++	unsigned long flags;
++	int i;
++
++	spin_lock_irqsave(&susfs_prefix_lock, flags);
++	seq_printf(m, "prefixes (%d/%d):\n", susfs_hidden_prefix_nr, SUSFS_HIDE_PREFIX_MAX);
++	for (i = 0; i < susfs_hidden_prefix_nr; i++)
++		seq_printf(m, "  %s\n", susfs_hidden_prefix[i]);
++	spin_unlock_irqrestore(&susfs_prefix_lock, flags);
++	seq_printf(m, "skipped_mounts=%d\n", atomic_read(&susfs_n_prefix_skipped));
++	return 0;
++}
++
++static int susfs_hide_mounts_open(struct inode *inode, struct file *file)
++{
++	if (current_uid().val != 0)
++		return -ENOENT;
++	if (!capable(CAP_SYS_ADMIN))
++		return -ENOENT;
++	return single_open(file, susfs_hide_mounts_show, NULL);
++}
++
++static ssize_t susfs_hide_mounts_write(struct file *file, const char __user *ubuf,
++				       size_t count, loff_t *ppos)
++{
++	char cmd[SUSFS_HIDE_PREFIX_LEN + 16];
++	char *op, *arg;
++
++	if (current_uid().val != 0)
++		return -ENOENT;
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (count == 0)
++		return 0;
++	if (count >= sizeof(cmd))
++		return -EINVAL;
++	if (copy_from_user(cmd, ubuf, count))
++		return -EFAULT;
++	cmd[count] = '\0';
++	strim(cmd);
++	if (!cmd[0])
++		return 0;
++
++	op = cmd;
++	arg = strchr(cmd, ' ');
++	if (arg) {
++		*arg++ = '\0';
++		arg = skip_spaces(arg);
++	}
++
++	if (!strcmp(op, "clear") && !arg) {
++		susfs_hide_prefix_clear();
++		return count;
++	}
++	if (!strcmp(op, "add") && arg) {
++		susfs_hide_prefix_add(arg);
++		return count;
++	}
++	if (!strcmp(op, "del") && arg) {
++		susfs_hide_prefix_del(arg);
++		return count;
++	}
++	/* 裸前缀等同 add */
++	susfs_hide_prefix_add(op);
++	return count;
++}
++
++static const struct proc_ops susfs_hide_mounts_ops = {
++	.proc_open	= susfs_hide_mounts_open,
++	.proc_read	= seq_read,
++	.proc_lseek	= seq_lseek,
++	.proc_release	= single_release,
++	.proc_write	= susfs_hide_mounts_write,
++};
 +
 +static bool susfs_hide_match(const char *name)
 +{
@@ -751,6 +948,9 @@ index 000000000..0000000
 +		}
 +		path_put(&p);
 +	}
++	/* 挂载前缀节点：名字用真名，管理器据此判定 hide_mount_prefix 可用 */
++	if (!proc_create("susfs_hide_mounts", 0444, NULL, &susfs_hide_mounts_ops))
++		pr_warn("susfs_hide_mounts: /proc node not created\n");
 +	/* 开机后模块才 insmod，这里补几轮 /sys/module 规则 */
 +	schedule_delayed_work(&susfs_hide_sysfs_dw, 10 * HZ);
 +	return 0;
