@@ -12,7 +12,7 @@ new file mode 100644
 index 000000000..0000000
 --- /dev/null
 +++ b/fs/oplus_mem_zone.c
-@@ -0,0 +1,958 @@
+@@ -0,0 +1,968 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * oplus_mem_zone.c - 按名字把指定内核模块从 /proc/modules 与 /proc/kallsyms 里抹掉
@@ -236,6 +236,7 @@ index 000000000..0000000
 + *                                所以只能用它，靠 STRICT 位对非 root 抹掉存在性）
 + */
 +static const char *const susfs_ctl_nodes[] = {
++	"/proc/susfs_hide_modules",
 +	"/proc/oplus_mem_zone",
 +	"/proc/susfs_hide_mounts",
 +};
@@ -777,8 +778,9 @@ index 000000000..0000000
 +	 *   oplus_mem_zone     —— 模块名单 + puid（伪装成厂商节点名）
 +	 *   susfs_hide_mounts  —— 挂载前缀（管理器要真名才认能力，只能靠这里抹掉） */
 +	static const char *const ctl_names[] = {
-+		"oplus_mem_zone",
-+		"susfs_hide_mounts",
++		"susfs_hide_modules",	/* 模块名隐藏（主节点，管理器认这个名字） */
++		"oplus_mem_zone",	/* 同上（兼容别名，脚本仍用这个） */
++		"susfs_hide_mounts",	/* 挂载前缀 */
 +	};
 +	int i;
 +
@@ -956,9 +958,17 @@ index 000000000..0000000
 +
 +static int __init oplus_mem_zone_init(void)
 +{
-+	if (!proc_create("oplus_mem_zone", 0444, NULL, &susfs_hide_proc_ops)) {
++	/*
++	 * 主节点用真名 susfs_hide_modules：管理器（ksud 的 PROC_NODES）据此判定
++	 * 「隐藏模块名称」可用，下发 "add <name>" 到这里。
++	 * 同时保留 oplus_mem_zone 作为兼容别名：现有开机脚本（96/95/99）继续可用，
++	 * 且这个名字伪装成厂商节点（真机有 /proc/oplus_mem 一族）。
++	 * 两个名字都对非 root 隐藏（susfs_proc_name_hidden 里的名单）。
++	 */
++	if (!proc_create("susfs_hide_modules", 0444, NULL, &susfs_hide_proc_ops))
++		pr_warn("susfs_hide_modules: /proc node not created\n");
++	if (!proc_create("oplus_mem_zone", 0444, NULL, &susfs_hide_proc_ops))
 +		pr_warn("oplus_mem_zone: /proc node not created\n");
-+	}
 +	/* 节点可见性交给 susfs_proc_name_hidden()，这里不再碰 inode flags */
 +	/* 挂载前缀节点：名字用真名，管理器据此判定 hide_mount_prefix 可用 */
 +	if (!proc_create("susfs_hide_mounts", 0444, NULL, &susfs_hide_mounts_ops))
