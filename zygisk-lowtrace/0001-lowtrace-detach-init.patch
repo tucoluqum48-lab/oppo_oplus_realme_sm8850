@@ -1,5 +1,5 @@
 --- /tmp/monitor.c.orig	2026-12-09 09:25:50.579999100 +0000
-+++ loader/src/ptracer/monitor.c	2026-12-09 09:47:20.391998608 +0000
++++ loader/src/ptracer/monitor.c	2026-12-09 10:06:08.091999932 +0000
 @@ -9,6 +9,10 @@
  #include <sys/socket.h>
  #include <sys/un.h>
@@ -48,7 +48,7 @@
          break;
        }
        case DAEMON64_SET_INFO:
-@@ -997,6 +1008,190 @@
+@@ -997,6 +1008,223 @@
    return true;
  }
  
@@ -145,6 +145,33 @@
 +  }
 +}
 +
++/* 判断是否真正的 zygote：读 /proc/<pid>/cmdline，argv 中含 zygote 关键标记 */
++static bool is_zygote_cmdline(pid_t pid) {
++  char path[64];
++  snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
++
++  int fd = open(path, O_RDONLY | O_CLOEXEC);
++  if (fd == -1) return false;
++
++  char buf[512];
++  ssize_t n = read(fd, buf, sizeof(buf) - 1);
++  close(fd);
++  if (n <= 0) return false;
++  buf[n] = '\0';
++
++  /* 把 '\0' 分隔的 argv 转成空格串，便于子串判断 */
++  for (ssize_t i = 0; i < n; i++) {
++    if (buf[i] == '\0') buf[i] = ' ';
++  }
++  buf[n] = '\0';
++
++  if (strstr(buf, "--zygote") != NULL) return true;
++  if (strstr(buf, "zygote64") != NULL) return true;
++  if (strstr(buf, "zygote32") != NULL) return true;
++
++  return false;
++}
++
 +/* 轮询：发现之后新出现的 zygote（init 的 fork 事件已不再被 ptrace 捕获） */
 +static void late_zygote_scan(void) {
 +  DIR *proc_dir = opendir("/proc");
@@ -183,14 +210,20 @@
 +    if (strcmp(program, APP_PROCESS_64) != 0 &&
 +        strcmp(program, APP_PROCESS_32) != 0) continue;
 +
++    /* 真正的 zygote：argv 里带 --zygote / zygote64 / zygote32；
++       普通应用进程虽然也用 app_process 启动，但 argv 不含这些标记 */
++    if (!is_zygote_cmdline(pid)) continue;
++
 +    if (zygote_seen(pid)) continue;
 +
 +    LOGI("Late zygote %d (%s) detected by polling", pid, program);
 +
 +    if (!late_inject_enabled) continue;
 +
-+    if (tracing_state != TRACING) {
-+      LOGW("Late zygote %d not injected (tracing_state != TRACING)", pid);
++    /* detach 之后 tracing_state 是 STOPPED，但这只表示"不再跟踪 init"，
++       与"能否注入晚到的 zygote"无关 → 只看 late_inject_enabled 开关 */
++    if (tracing_state == EXITING) {
++      LOGW("Late zygote %d not injected (monitor exiting)", pid);
 +      continue;
 +    }
 +
@@ -239,7 +272,7 @@
  void init_monitor() {
    LOGI("ReZygisk %s", ZKSU_VERSION);
  
-@@ -1027,6 +1222,40 @@
+@@ -1027,6 +1255,40 @@
  
    monitor_events_register_event(sigchld_listener_callback, sigchld_signal_fd, EPOLLIN | EPOLLET);
  
