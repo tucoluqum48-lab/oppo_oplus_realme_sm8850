@@ -30,11 +30,14 @@ jobs:
 
       - name: 检出 ReZygisk
         run: |
-          git clone https://github.com/PerformanC/ReZygisk.git rz
+          git clone --recurse-submodules https://github.com/PerformanC/ReZygisk.git rz
           cd rz
           git checkout "${{ github.event.inputs.rezygisk_ref }}"
+          git submodule update --init --recursive
           echo "HEAD: $(git rev-parse --short HEAD)"
-          ls
+          echo "--- 子模块 ---"
+          git submodule status || true
+          ls loader/src/external/ 2>/dev/null || true
 
       - name: 应用低痕迹补丁
         if: ${{ github.event.inputs.apply_patch == 'true' }}
