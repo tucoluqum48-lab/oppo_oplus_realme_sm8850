@@ -1,0 +1,264 @@
+--- /tmp/monitor.c.orig	2026-12-09 09:25:50.579999100 +0000
++++ loader/src/ptracer/monitor.c	2026-12-09 09:25:59.647999096 +0000
+@@ -9,6 +9,10 @@
+ #include <sys/socket.h>
+ #include <sys/un.h>
+ #include <sys/wait.h>
++#include <sys/timerfd.h>
++#include <dirent.h>
++#include <fcntl.h>
++#include <pthread.h>
+ 
+ #include "daemon.h"
+ #include "socket_utils.h"
+@@ -42,6 +46,190 @@
+ 
+ enum ptracer_tracing_state tracing_state = TRACING;
+ 
++/* ---------------------------------------------------------------------------
++ * 低痕迹模式（low-trace mode）
++ *
++ * 目的：FolkZygisk/ReZygisk 默认长期 PTRACE_SEIZE init(1) 以监听其 fork，
++ *       导致 /proc/1/status 的 TracerPid 长期非 0（可被检测器发现）。
++ *       本改动在"首批 zygote 注入完成"后主动 detach init，并改用轮询方式
++ *       发现之后出现的 zygote（zygote 重启、webview_zygote 等）。
++ *
++ * 环境变量：
++ *   REZYGISK_DETACH=0            关闭本特性（退回原生行为）
++ *   REZYGISK_DETACH_GRACE_MS=8000  注入完成后等待多久再 detach（毫秒）
++ *   REZYGISK_LATE_INJECT=0       关闭"轮询发现的 zygote 直接注入"
++ * ------------------------------------------------------------------------- */
++static int detach_timer_fd = -1;
++static bool detach_timer_armed = false;
++static bool detach_enabled = true;
++static bool late_inject_enabled = true;
++static int detach_grace_ms = 8000;
++
++#define SEEN_ZYGOTE_MAX 32
++static pid_t seen_zygotes[SEEN_ZYGOTE_MAX];
++static size_t seen_zygotes_nr = 0;
++static pthread_mutex_t seen_zygotes_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static bool zygote_seen(pid_t pid) {
++  bool found = false;
++
++  pthread_mutex_lock(&seen_zygotes_lock);
++  for (size_t i = 0; i < seen_zygotes_nr; i++) {
++    if (seen_zygotes[i] == pid) { found = true; break; }
++  }
++  if (!found && seen_zygotes_nr < SEEN_ZYGOTE_MAX) {
++    seen_zygotes[seen_zygotes_nr++] = pid;
++  } else if (!found) {
++    /* 环形覆盖最旧的一个，避免无限增长 */
++    memmove(&seen_zygotes[0], &seen_zygotes[1],
++            sizeof(pid_t) * (SEEN_ZYGOTE_MAX - 1));
++    seen_zygotes[SEEN_ZYGOTE_MAX - 1] = pid;
++  }
++  pthread_mutex_unlock(&seen_zygotes_lock);
++
++  return found;
++}
++
++static bool zygotes_all_injected(void) {
++  if (!status64.zygote_injected) return false;
++  if (status32.supported && !status32.zygote_injected) return false;
++
++  return true;
++}
++
++static void arm_detach_timer(void) {
++  if (!detach_enabled || detach_timer_armed || detach_timer_fd < 0) return;
++  if (!zygotes_all_injected()) return;
++
++  struct itimerspec its = {
++    .it_interval = { 0, 0 },
++    .it_value = {
++      .tv_sec = detach_grace_ms / 1000,
++      .tv_nsec = (long)(detach_grace_ms % 1000) * 1000000L
++    }
++  };
++
++  if (timerfd_settime(detach_timer_fd, 0, &its, NULL) == -1) {
++    PLOGE("timerfd_settime");
++    return;
++  }
++
++  detach_timer_armed = true;
++
++  LOGI("Zygotes injected, will detach init in %d ms (low-trace mode)", detach_grace_ms);
++}
++
++static void detach_timer_callback(void) {
++  uint64_t expirations;
++  if (read(detach_timer_fd, &expirations, sizeof(expirations)) == -1 && errno != EAGAIN) {
++    PLOGE("read timerfd");
++  }
++
++  detach_timer_armed = false;
++
++  if (tracing_state == TRACING) {
++    LOGI("Detaching from init (low-trace mode)");
++
++    tracing_state = STOPPING;
++    monitor_stop_reason = "low-trace detach";
++
++    ptrace(PTRACE_INTERRUPT, 1, 0, 0);
++
++    update_status(NULL);
++  }
++}
++
++/* 轮询：发现之后新出现的 zygote（init 的 fork 事件已不再被 ptrace 捕获） */
++static void late_zygote_scan(void) {
++  DIR *proc_dir = opendir("/proc");
++  if (proc_dir == NULL) return;
++
++  struct dirent *entry;
++  while ((entry = readdir(proc_dir)) != NULL) {
++    if (entry->d_name[0] < '0' || entry->d_name[0] > '9') continue;
++
++    pid_t pid = (pid_t)atoi(entry->d_name);
++    if (pid <= 1) continue;
++
++    char path[64];
++    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
++
++    FILE *fp = fopen(path, "re");
++    if (fp == NULL) continue;
++
++    char stat_buf[512];
++    size_t n = fread(stat_buf, 1, sizeof(stat_buf) - 1, fp);
++    fclose(fp);
++    if (n == 0) continue;
++    stat_buf[n] = '\0';
++
++    /* stat 格式：pid (comm) state ppid ... */
++    char *paren = strrchr(stat_buf, ')');
++    if (paren == NULL) continue;
++
++    char state = 0;
++    int ppid = 0;
++    if (sscanf(paren + 2, "%c %d", &state, &ppid) != 2) continue;
++    if (ppid != 1) continue;                 /* 只看 init 的子进程 */
++
++    char program[PATH_MAX];
++    if (get_program(pid, program, sizeof(program)) == -1) continue;
++    if (strcmp(program, APP_PROCESS_64) != 0 &&
++        strcmp(program, APP_PROCESS_32) != 0) continue;
++
++    if (zygote_seen(pid)) continue;
++
++    LOGI("Late zygote %d (%s) detected by polling", pid, program);
++
++    if (!late_inject_enabled) continue;
++
++    if (tracing_state != TRACING) {
++      LOGW("Late zygote %d not injected (tracing_state != TRACING)", pid);
++      continue;
++    }
++
++    bool is_64 = strcmp(program, APP_PROCESS_64) == 0;
++    if (!ensure_daemon_created(is_64)) {
++      LOGW("ReZygiskd %s-bit not running, skip late zygote %d", is_64 ? "64" : "32", pid);
++      continue;
++    }
++
++    int p = fork_dont_care();
++    if (p == 0) {
++      char pid_str[32];
++      snprintf(pid_str, sizeof(pid_str), "%d", pid);
++
++      const char *tracer = is_64 ? "./bin/zygisk-ptrace64" : "./bin/zygisk-ptrace32";
++      LOGI("late inject: exec %s trace %s --restart", tracer, pid_str);
++
++      execl(tracer, basename((char *)tracer), "trace", pid_str, "--restart", NULL);
++      PLOGE("exec late tracer");
++
++      _exit(1);
++    }
++  }
++
++  closedir(proc_dir);
++}
++
++static void *late_zygote_watcher(void *arg) {
++  (void)arg;
++
++  /* 前 30 秒加密采样，之后退到 500ms 一次 */
++  int ticks = 0;
++
++  while (monitor_events_running) {
++    late_zygote_scan();
++
++    struct timespec ts = { .tv_sec = 0, .tv_nsec = (ticks < 60 ? 100 : 500) * 1000000L };
++    nanosleep(&ts, NULL);
++
++    ticks++;
++  }
++
++  return NULL;
++}
++
+ struct rezygiskd_status {
+   bool supported;
+   bool zygote_injected;
+@@ -103,7 +291,7 @@
+ }
+ 
+ void monitor_events_loop() {
+-  struct epoll_event events[2];
++  struct epoll_event events[4];
+   while (monitor_events_running) {
+     int nfds = epoll_wait(monitor_epoll_fd, events, 2, -1);
+     if (nfds == -1 && errno != EINTR) {
+@@ -279,6 +467,9 @@
+ 
+         update_status(NULL);
+ 
++        /* 低痕迹模式：所有受支持 ABI 都注入完成后，安排 detach init */
++        arm_detach_timer();
++
+         break;
+       }
+       case DAEMON64_SET_INFO:
+@@ -1027,6 +1218,40 @@
+ 
+   monitor_events_register_event(sigchld_listener_callback, sigchld_signal_fd, EPOLLIN | EPOLLET);
+ 
++  /* ---- 低痕迹模式初始化 ---- */
++  const char *detach_env = getenv("REZYGISK_DETACH");
++  if (detach_env != NULL && strcmp(detach_env, "0") == 0) detach_enabled = false;
++
++  const char *late_env = getenv("REZYGISK_LATE_INJECT");
++  if (late_env != NULL && strcmp(late_env, "0") == 0) late_inject_enabled = false;
++
++  const char *grace_env = getenv("REZYGISK_DETACH_GRACE_MS");
++  if (grace_env != NULL) {
++    int v = atoi(grace_env);
++    if (v >= 0) detach_grace_ms = v;
++  }
++
++  if (detach_enabled) {
++    detach_timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
++    if (detach_timer_fd == -1) {
++      PLOGE("timerfd_create, low-trace detach disabled");
++    } else {
++      monitor_events_register_event(detach_timer_callback, detach_timer_fd, EPOLLIN | EPOLLET);
++    }
++
++    pthread_t watcher;
++    if (pthread_create(&watcher, NULL, late_zygote_watcher, NULL) == 0) {
++      pthread_detach(watcher);
++
++      LOGI("Low-trace mode enabled (grace=%d ms, late-inject=%s)",
++           detach_grace_ms, late_inject_enabled ? "on" : "off");
++    } else {
++      LOGE("failed to start late zygote watcher");
++    }
++  } else {
++    LOGI("Low-trace mode disabled by REZYGISK_DETACH=0");
++  }
++
+   monitor_events_loop();
+ 
+   /* INFO: Once it stops the loop, we cannot access the epool data, so we
