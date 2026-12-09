@@ -12,10 +12,10 @@ on:
   workflow_dispatch:
     inputs:
       finasu_ref:
-        description: 'FinaSU 源码 ref（默认精确版本 tag，如 v1.8.4；填 main 跟主分支；填 dev 跟开发分支）'
+        description: 'FinaSU 源码 ref（默认 main 跟主分支；填精确 tag 如 v1.8.4 可固定版本；填 dev 跟开发分支）'
         required: true
         type: string
-        default: 'v1.8.4'
+        default: 'main'
       ksu_type:
         description: 'root 实现（本线固定 FinaSU 驱动 + DeepseekSU 管理器，无其它选项）'
         required: true
