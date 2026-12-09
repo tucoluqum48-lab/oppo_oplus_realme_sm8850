@@ -11,6 +11,11 @@ env:
 on:
   workflow_dispatch:
     inputs:
+      finasu_ref:
+        description: 'FinaSU 源码 ref（默认精确版本 tag，如 v1.8.4；填 main 跟主分支；填 dev 跟开发分支）'
+        required: true
+        type: string
+        default: 'v1.8.4'
       ksu_type:
         description: 'root 实现（本线固定 FinaSU 驱动 + DeepseekSU 管理器，无其它选项）'
         required: true
@@ -268,7 +273,7 @@ jobs:
         run: |
           echo "正在集成 FinaSU（实验线）…"
           cd kernel_workspace
-          FINASU_REF=dev
+          FINASU_REF="${{ github.event.inputs.finasu_ref }}"
           curl -LSs "https://raw.githubusercontent.com/LyraVoid/FinaSU/refs/heads/${FINASU_REF}/kernel/setup.sh" -o /tmp/finasu_setup.sh
           ( cd ./common && sh /tmp/finasu_setup.sh "${FINASU_REF}" ) || { echo "FinaSU setup 失败"; exit 1; }
 
