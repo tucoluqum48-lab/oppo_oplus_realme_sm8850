@@ -1,5 +1,5 @@
 --- /tmp/monitor.c.orig	2026-12-09 09:25:50.579999100 +0000
-+++ loader/src/ptracer/monitor.c	2026-12-09 09:25:59.647999096 +0000
++++ loader/src/ptracer/monitor.c	2026-12-09 09:47:20.391998608 +0000
 @@ -9,6 +9,10 @@
  #include <sys/socket.h>
  #include <sys/un.h>
@@ -11,9 +11,46 @@
  
  #include "daemon.h"
  #include "socket_utils.h"
-@@ -42,6 +46,190 @@
+@@ -22,6 +26,9 @@
+ 
+ static bool update_status(const char *message);
+ 
++/* 低痕迹模式：注入完成后 detach init（定义在文件末尾） */
++static void arm_detach_timer(void);
++
+ const char *monitor_stop_reason = NULL;
+ 
+ struct environment_information {
+@@ -42,6 +49,7 @@
  
  enum ptracer_tracing_state tracing_state = TRACING;
+ 
++
+ struct rezygiskd_status {
+   bool supported;
+   bool zygote_injected;
+@@ -103,7 +111,7 @@
+ }
+ 
+ void monitor_events_loop() {
+-  struct epoll_event events[2];
++  struct epoll_event events[4];
+   while (monitor_events_running) {
+     int nfds = epoll_wait(monitor_epoll_fd, events, 2, -1);
+     if (nfds == -1 && errno != EINTR) {
+@@ -279,6 +287,9 @@
+ 
+         update_status(NULL);
+ 
++        /* 低痕迹模式：所有受支持 ABI 都注入完成后，安排 detach init */
++        arm_detach_timer();
++
+         break;
+       }
+       case DAEMON64_SET_INFO:
+@@ -997,6 +1008,190 @@
+   return true;
+ }
  
 +/* ---------------------------------------------------------------------------
 + * 低痕迹模式（low-trace mode）
@@ -199,29 +236,10 @@
 +  return NULL;
 +}
 +
- struct rezygiskd_status {
-   bool supported;
-   bool zygote_injected;
-@@ -103,7 +291,7 @@
- }
+ void init_monitor() {
+   LOGI("ReZygisk %s", ZKSU_VERSION);
  
- void monitor_events_loop() {
--  struct epoll_event events[2];
-+  struct epoll_event events[4];
-   while (monitor_events_running) {
-     int nfds = epoll_wait(monitor_epoll_fd, events, 2, -1);
-     if (nfds == -1 && errno != EINTR) {
-@@ -279,6 +467,9 @@
- 
-         update_status(NULL);
- 
-+        /* 低痕迹模式：所有受支持 ABI 都注入完成后，安排 detach init */
-+        arm_detach_timer();
-+
-         break;
-       }
-       case DAEMON64_SET_INFO:
-@@ -1027,6 +1218,40 @@
+@@ -1027,6 +1222,40 @@
  
    monitor_events_register_event(sigchld_listener_callback, sigchld_signal_fd, EPOLLIN | EPOLLET);
  
