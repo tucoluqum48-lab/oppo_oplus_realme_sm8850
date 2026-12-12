@@ -420,48 +420,6 @@ jobs:
               || echo "  → 警告：sus_type 挂点缺失"
           fi
 
-      - name: 注入 getpriority 调试日志（临时，用于定位春秋 Fgetpriority 探测行为）
-        run: |
-          set -e
-          cd kernel_workspace/common
-          python3 - <<'PYEOF'
-          import re, sys
-
-          TARGETS = [
-              ("SYSCALL_DEFINE2(getpriority", "GP"),
-              ("SYSCALL_DEFINE3(setpriority", "SP"),
-              ("SYSCALL_DEFINE2(ioprio_get", "IG"),
-              ("SYSCALL_DEFINE3(ioprio_set", "IS"),
-          ]
-
-          def instrument(path):
-              src = open(path, encoding="utf-8", errors="ignore").read()
-              total = 0
-              for sig, tag in TARGETS:
-                  i = src.find(sig)
-                  if i < 0:
-                      print("MISS %s" % sig)
-                      continue
-                  j = src.find("{", i)
-                  if j < 0:
-                      continue
-                  # 参数名随函数不同：getpriority(which, who) / setpriority(which, who, niceval) / ioprio_get(which, who)
-                  ins = ('\n\tpr_info("FPROBE %s comm=%%s pid=%%d uid=%%u which=%%d who=%%d\\n", '
-                         'current->comm, current->pid, current_uid().val, (int)which, (int)who);' % tag)
-                  src = src[:j+1] + ins + src[j+1:]
-                  total += 1
-              open(path, "w", encoding="utf-8").write(src)
-              return total
-
-          n = instrument("kernel/sys.c")
-          m = instrument("block/ioprio.c")
-          print("instrumented: sys.c=%d ioprio.c=%d" % (n, m))
-          if n + m < 4:
-              print("::warning::注入点不足 4 个，可能上游签名变了")
-          PYEOF
-          echo '--- 注入结果 ---'
-          grep -n 'FPROBE' kernel/sys.c block/ioprio.c | head -8 || true
-
       - name: 检查 SUSFS Inline 前提（hook_backend=inline 时强制）
         if: inputs.hook_backend == 'inline'
         run: |
