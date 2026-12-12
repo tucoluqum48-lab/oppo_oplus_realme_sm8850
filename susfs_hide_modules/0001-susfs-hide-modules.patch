@@ -7,15 +7,15 @@ Subject: [PATCH] susfs: hide selected kernel modules from /proc/modules and /pro
   - /sys/module/<name> 由本模块置 strict 位，对所有非 root 生效（root 仍可见）
 
 前置：susfs 主补丁 50_add_susfs_in_gki-*.patch 已应用（本补丁排在其后）。
-diff --git a/fs/oplus_mem_zone.c b/fs/oplus_mem_zone.c
+diff --git a/fs/susfs_hide_modules.c b/fs/susfs_hide_modules.c
 new file mode 100644
 index 000000000..0000000
 --- /dev/null
-+++ b/fs/oplus_mem_zone.c
-@@ -0,0 +1,968 @@
++++ b/fs/susfs_hide_modules.c
+@@ -0,0 +1,657 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
-+ * oplus_mem_zone.c - 按名字把指定内核模块从 /proc/modules 与 /proc/kallsyms 里抹掉
++ * susfs_hide_modules.c - 按名字把指定内核模块从 /proc/modules 与 /proc/kallsyms 里抹掉
 + *
 + * 与 susfs4ksu-for-lkm 的 hide_modules 等价，但走源码：没有 .ko、没有运行时 hook、
 + * 没有模块条目需要自己擦。
@@ -41,28 +41,18 @@ index 000000000..0000000
 +#include <linux/kernel.h>
 +#include <linux/init.h>
 +#include <linux/module.h>	/* MODULE_NAME_LEN */
-+#include <linux/export.h>	/* EXPORT_SYMBOL_GPL */
 +#include <linux/string.h>
 +#include <linux/spinlock.h>
 +#include <linux/atomic.h>
 +#include <linux/fs.h>		/* set_bit + inode->i_mapping */
 +#include <linux/namei.h>	/* kern_path */
-+#include <linux/mount.h>	/* struct vfsmount / d_path */
-+#include "mount.h"		/* fs 私有：real_mount() / struct mount */
 +#include <linux/workqueue.h>	/* 延迟同步 /sys/module 规则 */
-+#include <linux/dcache.h>	/* d_invalidate */
-+#include <linux/vmalloc.h>	/* vmalloc/vfree */
-+#include <linux/fcntl.h>	/* O_RDONLY / O_NOATIME */
-+#include <linux/cred.h>	/* prepare_creds / commit_creds */
-+#include <linux/crc32.h>	/* crc32 */
-+#include <linux/slab.h>
-+#include <linux/gfp.h>	/* __get_free_page / free_page */
-+#include <linux/oplus_mem_zone.h>
++#include <linux/susfs_hide_modules.h>
 +#include <linux/proc_fs.h>
 +#include <linux/seq_file.h>
 +#include <linux/uaccess.h>
 +#include <linux/capability.h>
-+#include <linux/oplus_mem_zone.h>
++#include <linux/susfs_hide_modules.h>
 +
 +/*
 + * 编译期名单。名字必须精确匹配 struct module->name，也就是
@@ -77,11 +67,6 @@ index 000000000..0000000
 + *	"qpace_drv",
 + *	"qpace_zram",
 + */
-+/* 上游 SUSFS 2.4.0 提供的内核态入口（由本补丁在 fs/susfs.c 中补充实现） */
-+extern int susfs_kernel_set_priority_apps(const char *apps);
-+extern int susfs_kernel_set_sus_path_apps(const char *apps);
-+extern int susfs_kernel_set_priority_uids(const char *uids);
-+
 +static const char *const susfs_hidden_modules[] = {
 +	"none.invalid",
 +};
@@ -99,6 +84,7 @@ index 000000000..0000000
 +static atomic_t susfs_n_sym_skipped = ATOMIC_INIT(0);
 +static atomic_t susfs_n_symname_skipped = ATOMIC_INIT(0);
 +static atomic_t susfs_n_sysfs_marked = ATOMIC_INIT(0);
++static atomic_t prio_uid_cnt = ATOMIC_INIT(0);
 +
 +/* 中断/seq_file 上下文都可能调用：不分配、不睡眠 */
 +/*
@@ -219,252 +205,6 @@ index 000000000..0000000
 +	if (++susfs_hide_sysfs_rounds < 4)
 +		schedule_delayed_work(&susfs_hide_sysfs_dw, 15 * HZ);
 +}
-+
-+/*
-+ * 控制节点的 dentry 可能在开机脚本写入时被缓存（d_invalidate 遇 EBUSY 失败），
-+ * 此后非 root 的 stat 会直接命中缓存、绕过 lookup 过滤，最终被 SELinux 判成 EACCES。
-+ * 这里在写入后补几轮失效，让缓存真正掉出去。
-+ */
-+static void susfs_ctl_dentry_work(struct work_struct *w);
-+static DECLARE_DELAYED_WORK(susfs_ctl_dentry_dw, susfs_ctl_dentry_work);
-+static int susfs_ctl_dentry_rounds;
-+
-+/*
-+ * 两个控制节点都要处理：
-+ *   /proc/oplus_mem_zone      —— 模块名单 + puid 过滤（伪装成厂商节点名）
-+ *   /proc/susfs_hide_mounts   —— 挂载前缀（管理器要这个名字才认能力，
-+ *                                所以只能用它，靠 STRICT 位对非 root 抹掉存在性）
-+ */
-+static const char *const susfs_ctl_nodes[] = {
-+	"/proc/susfs_hide_modules",
-+	"/proc/oplus_mem_zone",
-+	"/proc/susfs_hide_mounts",
-+};
-+
-+/*
-+ * 控制节点的可见性完全由 susfs_proc_name_hidden() 负责：
-+ * procfs 的 readdir / lookup 走 proc_dir_entry 链表，与 inode flags 无关，
-+ * 所以这里不需要（也不能靠）STRICT 位。只做 dentry 失效：
-+ * 开机脚本写入时 dentry 可能已被缓存，缓存命中会绕过 proc_lookup 的名字过滤，
-+ * 失效几轮后非 root 的 lookup 才会重新走过滤，得到 ENOENT。
-+ */
-+static void susfs_ctl_mark_one(const char *path)
-+{
-+	struct path p;
-+
-+	if (kern_path(path, 0, &p))
-+		return;
-+
-+	d_invalidate(p.dentry);
-+	path_put(&p);
-+}
-+
-+static void susfs_ctl_dentry_work(struct work_struct *w)
-+{
-+	int i;
-+
-+	for (i = 0; i < ARRAY_SIZE(susfs_ctl_nodes); i++)
-+		susfs_ctl_mark_one(susfs_ctl_nodes[i]);
-+
-+	if (++susfs_ctl_dentry_rounds < 6)
-+		schedule_delayed_work(&susfs_ctl_dentry_dw, 2 * HZ);
-+}
-+
-+/* ---------------- 挂载前缀隐藏（等价 SUSFS hide_mount_prefix） ---------------- */
-+/*
-+ * 目的：按"挂载点绝对路径前缀"把挂载条目从 /proc/self/mounts、mountinfo、
-+ *       mountstats 的输出里跳过（仅非 root）。
-+ * 与已有的 dex2oat 硬编码过滤并存：那个是编译期兜底，这个是可配置的通用能力。
-+ * 控制节点：/proc/susfs_hide_mounts（名字用真名，管理器据此判定能力可用）
-+ *   写 "add <前缀>" / "del <前缀>" / "clear"，读则列出当前前缀。
-+ */
-+#define SUSFS_HIDE_PREFIX_MAX	16
-+#define SUSFS_HIDE_PREFIX_LEN	192
-+
-+static char susfs_hidden_prefix[SUSFS_HIDE_PREFIX_MAX][SUSFS_HIDE_PREFIX_LEN];
-+static int susfs_hidden_prefix_nr;
-+static DEFINE_SPINLOCK(susfs_prefix_lock);
-+static atomic_t susfs_n_prefix_skipped = ATOMIC_INIT(0);
-+
-+static void susfs_hide_prefix_add(const char *pfx)
-+{
-+	unsigned long flags;
-+	int i;
-+
-+	if (!pfx || !pfx[0] || strlen(pfx) >= SUSFS_HIDE_PREFIX_LEN)
-+		return;
-+	spin_lock_irqsave(&susfs_prefix_lock, flags);
-+	for (i = 0; i < susfs_hidden_prefix_nr; i++) {
-+		if (!strcmp(susfs_hidden_prefix[i], pfx)) {
-+			spin_unlock_irqrestore(&susfs_prefix_lock, flags);
-+			return;
-+		}
-+	}
-+	if (susfs_hidden_prefix_nr < SUSFS_HIDE_PREFIX_MAX) {
-+		strscpy(susfs_hidden_prefix[susfs_hidden_prefix_nr], pfx,
-+			SUSFS_HIDE_PREFIX_LEN);
-+		susfs_hidden_prefix_nr++;
-+	}
-+	spin_unlock_irqrestore(&susfs_prefix_lock, flags);
-+}
-+
-+static void susfs_hide_prefix_del(const char *pfx)
-+{
-+	unsigned long flags;
-+	int i;
-+
-+	if (!pfx || !pfx[0])
-+		return;
-+	spin_lock_irqsave(&susfs_prefix_lock, flags);
-+	for (i = 0; i < susfs_hidden_prefix_nr; i++) {
-+		if (!strcmp(susfs_hidden_prefix[i], pfx)) {
-+			memmove(susfs_hidden_prefix[i], susfs_hidden_prefix[i + 1],
-+				sizeof(susfs_hidden_prefix[0]) *
-+				(susfs_hidden_prefix_nr - i - 1));
-+			susfs_hidden_prefix_nr--;
-+			break;
-+		}
-+	}
-+	spin_unlock_irqrestore(&susfs_prefix_lock, flags);
-+}
-+
-+static void susfs_hide_prefix_clear(void)
-+{
-+	unsigned long flags;
-+
-+	spin_lock_irqsave(&susfs_prefix_lock, flags);
-+	susfs_hidden_prefix_nr = 0;
-+	spin_unlock_irqrestore(&susfs_prefix_lock, flags);
-+}
-+
-+/*
-+ * 供 fs/proc_namespace.c 的 show_* 调用：命中前缀则返回 true（调用方 return 0 跳过）。
-+ * root 不受影响；表为空时零开销（只读一个 atomic）。
-+ */
-+bool susfs_mount_prefix_should_hide(struct vfsmount *mnt)
-+{
-+	struct mount *r;
-+	struct path path;
-+	char *buf, *p;
-+	char tab[SUSFS_HIDE_PREFIX_MAX][SUSFS_HIDE_PREFIX_LEN];
-+	unsigned long flags;
-+	int i, nr;
-+	bool hit = false;
-+
-+	if (!READ_ONCE(susfs_hidden_prefix_nr) || !mnt)
-+		return false;
-+	if (current_uid().val == 0)
-+		return false;
-+
-+	r = real_mount(mnt);
-+	if (!r || !r->mnt_parent || !r->mnt_mountpoint)
-+		return false;
-+
-+	buf = (char *)__get_free_page(GFP_KERNEL);
-+	if (!buf)
-+		return false;
-+
-+	path.mnt = &r->mnt_parent->mnt;
-+	path.dentry = r->mnt_mountpoint;
-+	p = d_path(&path, buf, PAGE_SIZE);
-+	if (!IS_ERR(p)) {
-+		spin_lock_irqsave(&susfs_prefix_lock, flags);
-+		nr = susfs_hidden_prefix_nr;
-+		if (nr > SUSFS_HIDE_PREFIX_MAX)
-+			nr = SUSFS_HIDE_PREFIX_MAX;
-+		memcpy(tab, susfs_hidden_prefix, sizeof(tab[0]) * nr);
-+		spin_unlock_irqrestore(&susfs_prefix_lock, flags);
-+
-+		for (i = 0; i < nr; i++) {
-+			if (tab[i][0] && !strncmp(p, tab[i], strlen(tab[i]))) {
-+				hit = true;
-+				break;
-+			}
-+		}
-+		if (hit)
-+			atomic_inc(&susfs_n_prefix_skipped);
-+	}
-+	free_page((unsigned long)buf);
-+	return hit;
-+}
-+EXPORT_SYMBOL_GPL(susfs_mount_prefix_should_hide);
-+
-+/* ---------------- /proc/susfs_hide_mounts 控制节点 ---------------- */
-+static int susfs_hide_mounts_show(struct seq_file *m, void *v)
-+{
-+	unsigned long flags;
-+	int i;
-+
-+	spin_lock_irqsave(&susfs_prefix_lock, flags);
-+	seq_printf(m, "prefixes (%d/%d):\n", susfs_hidden_prefix_nr, SUSFS_HIDE_PREFIX_MAX);
-+	for (i = 0; i < susfs_hidden_prefix_nr; i++)
-+		seq_printf(m, "  %s\n", susfs_hidden_prefix[i]);
-+	spin_unlock_irqrestore(&susfs_prefix_lock, flags);
-+	seq_printf(m, "skipped_mounts=%d\n", atomic_read(&susfs_n_prefix_skipped));
-+	return 0;
-+}
-+
-+static int susfs_hide_mounts_open(struct inode *inode, struct file *file)
-+{
-+	if (current_uid().val != 0)
-+		return -ENOENT;
-+	if (!capable(CAP_SYS_ADMIN))
-+		return -ENOENT;
-+	return single_open(file, susfs_hide_mounts_show, NULL);
-+}
-+
-+static ssize_t susfs_hide_mounts_write(struct file *file, const char __user *ubuf,
-+				       size_t count, loff_t *ppos)
-+{
-+	char cmd[SUSFS_HIDE_PREFIX_LEN + 16];
-+	char *op, *arg;
-+
-+	if (current_uid().val != 0)
-+		return -ENOENT;
-+	if (!capable(CAP_SYS_ADMIN))
-+		return -EPERM;
-+	if (count == 0)
-+		return 0;
-+	if (count >= sizeof(cmd))
-+		return -EINVAL;
-+	if (copy_from_user(cmd, ubuf, count))
-+		return -EFAULT;
-+	cmd[count] = '\0';
-+	strim(cmd);
-+	if (!cmd[0])
-+		return 0;
-+
-+	op = cmd;
-+	arg = strchr(cmd, ' ');
-+	if (arg) {
-+		*arg++ = '\0';
-+		arg = skip_spaces(arg);
-+	}
-+
-+	if (!strcmp(op, "clear") && !arg) {
-+		susfs_hide_prefix_clear();
-+		return count;
-+	}
-+	if (!strcmp(op, "add") && arg) {
-+		susfs_hide_prefix_add(arg);
-+		return count;
-+	}
-+	if (!strcmp(op, "del") && arg) {
-+		susfs_hide_prefix_del(arg);
-+		return count;
-+	}
-+	/* 裸前缀等同 add */
-+	susfs_hide_prefix_add(op);
-+	return count;
-+}
-+
-+static const struct proc_ops susfs_hide_mounts_ops = {
-+	.proc_open	= susfs_hide_mounts_open,
-+	.proc_read	= seq_read,
-+	.proc_lseek	= seq_lseek,
-+	.proc_release	= single_release,
-+	.proc_write	= susfs_hide_mounts_write,
-+};
 +
 +static bool susfs_hide_match(const char *name)
 +{
@@ -767,33 +507,79 @@ index 000000000..0000000
 +	return first_skip <= n;
 +}
 +
-+/*
-+ * procfs 节点隐藏：非 root 直接当它不存在。
-+ * procfs 的可见性由 proc_dir_entry 链表决定（readdir / lookup），
-+ * 与 inode flags 无关，所以必须在遍历处过滤。
-+ */
-+bool susfs_proc_name_hidden(const char *name, unsigned int len)
++/* ------------------------------------------------------------------
++ * priority uid filter
++ *
++ * 目的：堵住"通过优先级相关 syscall 枚举运行中 app"这条路。
++ *   getpriority/setpriority/ioprio_get/ioprio_set 都接受一个 uid 参数，
++ *   返回该 uid 下进程的信息，从而绕开 hidepid 判断某个 app 是否在跑。
++ *
++ * 做法：维护一份 app uid 位图（10000-19999），被过滤的 uid 让调用方
++ *       得到 -ESRCH，和"该 uid 没有进程"完全一样。
++ *
++ * 配置：echo "puid 10335 10337 ..." > /proc/oplus_mem_zone
++ *       echo "puid clear"            > /proc/oplus_mem_zone
++ * ------------------------------------------------------------------ */
++
++#define PRIO_UID_MIN	10000
++#define PRIO_UID_MAX	19999
++#define PRIO_UID_NUM	(PRIO_UID_MAX - PRIO_UID_MIN + 1)
++
++static DECLARE_BITMAP(prio_uid_bits, PRIO_UID_NUM);
++static DEFINE_SPINLOCK(prio_uid_lock);
++
++bool susfs_prio_uid_filtered(u32 uid)
 +{
-+	/* 两个控制节点都要对非 root 隐藏：
-+	 *   oplus_mem_zone     —— 模块名单 + puid（伪装成厂商节点名）
-+	 *   susfs_hide_mounts  —— 挂载前缀（管理器要真名才认能力，只能靠这里抹掉） */
-+	static const char *const ctl_names[] = {
-+		"susfs_hide_modules",	/* 模块名隐藏（主节点，管理器认这个名字） */
-+		"oplus_mem_zone",	/* 同上（兼容别名，脚本仍用这个） */
-+		"susfs_hide_mounts",	/* 挂载前缀 */
-+	};
-+	int i;
++	u32 app = uid % 100000;
 +
-+	if (!name || !len)
++	if (app < PRIO_UID_MIN || app > PRIO_UID_MAX)
 +		return false;
++	if (!atomic_read(&prio_uid_cnt))
++		return false;		/* 默认空表：一次 atomic 读就返回 */
++	return test_bit((unsigned int)(app - PRIO_UID_MIN), prio_uid_bits);
++}
 +
-+	for (i = 0; i < ARRAY_SIZE(ctl_names); i++) {
-+		if (len == strlen(ctl_names[i]) &&
-+		    !memcmp(name, ctl_names[i], len))
-+			return current_uid().val != 0;
++/*
++ * 原子生效：先在影子位图上构建完整名单，再用一次 memcpy 切换到生效位图。
++ *
++ * 旧实现是"先 bitmap_zero(生效位图) 再逐条置位"，而读取侧
++ * susfs_prio_uid_filtered() 是无锁读的 —— 于是清空到填满之间会露出一个窗口：
++ * 此刻 prio_uid_cnt 为 0、位图只填了一部分，查询会看到"本该被过滤的 uid
++ * 突然返回真实值"。检测器如果在这个窗口里连查两遍同一 uid，就会得到
++ * 不一致的答案，从而判定"有人在动态改返回值"。
++ *
++ * 改为：构建(next) → 锁内 memcpy(生效) → 更新计数。
++ * 读者要么看到上一份完整名单，要么看到新一份完整名单，不会看到半份。
++ */
++static void susfs_hide_prio_set(char *arg)
++{
++	DECLARE_BITMAP(next_bits, PRIO_UID_NUM);
++	unsigned long flags;
++	char *tok, *p = arg;
++	u32 uid;
++	int cnt = 0;
++
++	bitmap_zero(next_bits, PRIO_UID_NUM);
++
++	if (arg) {
++		while ((tok = strsep(&p, " ,\t")) != NULL) {
++			tok = skip_spaces(tok);
++			if (!*tok)
++				continue;
++			if (kstrtou32(tok, 10, &uid))
++				continue;
++			if (uid < PRIO_UID_MIN || uid > PRIO_UID_MAX)
++				continue;
++			if (!test_and_set_bit((unsigned int)(uid - PRIO_UID_MIN),
++					      next_bits))
++				cnt++;
++		}
 +	}
 +
-+	return false;
++	spin_lock_irqsave(&prio_uid_lock, flags);
++	memcpy(prio_uid_bits, next_bits, sizeof(next_bits));
++	atomic_set(&prio_uid_cnt, cnt);
++	spin_unlock_irqrestore(&prio_uid_lock, flags);
 +}
 +
 +static int susfs_hide_show(struct seq_file *m, void *v)
@@ -814,31 +600,25 @@ index 000000000..0000000
 +	spin_unlock_irqrestore(&susfs_hidden_lock, flags);
 +	seq_puts(m, "\n");
 +
-+	seq_puts(m, "filter: 由上游 SUSFS 2.4.0 管理（papp/sallow 按包名下发）\n");
 +	seq_printf(m, "skipped: modules_lines=%d kallsyms_lines=%d symbolname=%d sysfs_marked=%d\n",
 +		   atomic_read(&susfs_n_mod_skipped),
 +		   atomic_read(&susfs_n_sym_skipped),
 +		   atomic_read(&susfs_n_symname_skipped),
 +		   atomic_read(&susfs_n_sysfs_marked));
++	seq_printf(m, "prio: %d uid\n", atomic_read(&prio_uid_cnt));
 +
 +	return 0;
 +}
 +
 +static int susfs_hide_open(struct inode *inode, struct file *file)
 +{
-+	/*
-+	 * 非 root 一律当成"文件不存在"：-ENOENT 与路径真不存在无法区分，
-+	 * 不会像 -EPERM/-EACCES 那样暴露"这里有个受保护的东西"。
-+	 */
-+	if (current_uid().val != 0)
-+		return -ENOENT;
 +	if (!capable(CAP_SYS_ADMIN))
-+		return -ENOENT;
++		return -EPERM;
 +	return single_open(file, susfs_hide_show, NULL);
 +}
 +
-+static ssize_t susfs_hide_write_locked(struct file *file, const char __user *ubuf,
-+				       size_t count, loff_t *ppos)
++static ssize_t susfs_hide_write(struct file *file, const char __user *ubuf,
++				size_t count, loff_t *ppos)
 +{
 +	/* 1024 够放 ~160 个 uid（puid 命令一次性下发整份名单） */
 +	char cmd[1024], *op, *arg;
@@ -869,6 +649,10 @@ index 000000000..0000000
 +		susfs_hide_rt_clear();
 +		return count;
 +	}
++	if (!strcmp(op, "puid")) {
++		susfs_hide_prio_set(arg);
++		return count;
++	}
 +	if (!strcmp(op, "add")) {
 +		ret = susfs_hide_rt_add(arg);
 +		return ret ? ret : count;
@@ -878,118 +662,39 @@ index 000000000..0000000
 +		return ret ? ret : count;
 +	}
 +
-+	/*
-+	 * papp / sallow：把包名交给上游 SUSFS 2.4.0 的过滤实现
-+	 * （上游按包名解析 uid，自己维护位图与重新解析线程）
-+	 */
-+	if (!strcmp(op, "papp") || !strcmp(op, "sallow")) {
-+		/* 上游解析器按逗号切分包名，这里把空格统一转成逗号 */
-+		char *q = arg;
-+
-+		if (!q)
-+			return -EINVAL;
-+		while (*q) {
-+			if (*q == ' ')
-+				*q = ',';
-+			q++;
-+		}
-+		if (!strcmp(op, "papp"))
-+			ret = susfs_kernel_set_priority_apps(arg);
-+		else
-+			ret = susfs_kernel_set_sus_path_apps(arg);
-+		return ret ? ret : count;
-+	}
-+	if (!strcmp(op, "puid")) {
-+		/* 直接按 uid 填位图：不依赖 packages.list 解析，保底路径 */
-+		char *q = arg;
-+
-+		if (!q)
-+			return -EINVAL;
-+		while (*q) {
-+			if (*q == ' ')
-+				*q = ',';
-+			q++;
-+		}
-+		ret = susfs_kernel_set_priority_uids(arg);
-+		return ret ? ret : count;
-+	}
-+
 +	/* 裸名字等同 add，方便脚本一次写一行 */
 +	return susfs_hide_rt_add(op) ? -EINVAL : count;
-+}
-+
-+/*
-+ * 写完之后把 dentry 从 dcache 踢掉：
-+ * 平时这个路径被缓存着，非 root 的 stat 会直接命中缓存，
-+ * 从而绕过 proc_lookup_de() 的过滤、最终被 SELinux 判成 EACCES。
-+ * 失效后下一次查找必须走 proc 链表 → 我们的过滤返回 ENOENT。
-+ */
-+static ssize_t susfs_hide_write(struct file *file, const char __user *ubuf,
-+				size_t count, loff_t *ppos)
-+{
-+	ssize_t ret = susfs_hide_write_locked(file, ubuf, count, ppos);
-+
-+	if (ret > 0 && file) {
-+		d_invalidate(file->f_path.dentry);
-+		susfs_ctl_dentry_rounds = 0;
-+		schedule_delayed_work(&susfs_ctl_dentry_dw, HZ / 2);
-+	}
-+
-+	return ret;
-+}
-+
-+/*
-+ * 关闭时立刻让 dentry 失效：开机脚本是 open→write→close，
-+ * close 时文件已不被占用，d_invalidate 几乎必定成功 → 窗口期接近 0。
-+ */
-+static int susfs_hide_release(struct inode *inode, struct file *file)
-+{
-+	d_invalidate(file->f_path.dentry);
-+	return single_release(inode, file);
 +}
 +
 +static const struct proc_ops susfs_hide_proc_ops = {
 +	.proc_open	= susfs_hide_open,
 +	.proc_read	= seq_read,
 +	.proc_lseek	= seq_lseek,
-+	.proc_release	= susfs_hide_release,
++	.proc_release	= single_release,
 +	.proc_write	= susfs_hide_write,
 +};
 +
-+static int __init oplus_mem_zone_init(void)
++static int __init susfs_hide_modules_init(void)
 +{
-+	/*
-+	 * 主节点用真名 susfs_hide_modules：管理器（ksud 的 PROC_NODES）据此判定
-+	 * 「隐藏模块名称」可用，下发 "add <name>" 到这里。
-+	 * 同时保留 oplus_mem_zone 作为兼容别名：现有开机脚本（96/95/99）继续可用，
-+	 * 且这个名字伪装成厂商节点（真机有 /proc/oplus_mem 一族）。
-+	 * 两个名字都对非 root 隐藏（susfs_proc_name_hidden 里的名单）。
-+	 */
-+	if (!proc_create("susfs_hide_modules", 0444, NULL, &susfs_hide_proc_ops))
++	if (!proc_create("oplus_mem_zone", 0600, NULL, &susfs_hide_proc_ops))
 +		pr_warn("susfs_hide_modules: /proc node not created\n");
-+	if (!proc_create("oplus_mem_zone", 0444, NULL, &susfs_hide_proc_ops))
-+		pr_warn("oplus_mem_zone: /proc node not created\n");
-+	/* 节点可见性交给 susfs_proc_name_hidden()，这里不再碰 inode flags */
-+	/* 挂载前缀节点：名字用真名，管理器据此判定 hide_mount_prefix 可用 */
-+	if (!proc_create("susfs_hide_mounts", 0444, NULL, &susfs_hide_mounts_ops))
-+		pr_warn("susfs_hide_mounts: /proc node not created\n");
 +	/* 开机后模块才 insmod，这里补几轮 /sys/module 规则 */
 +	schedule_delayed_work(&susfs_hide_sysfs_dw, 10 * HZ);
 +	return 0;
 +}
 +/* late_initcall：确保 procfs 的 root 已就绪再建节点 */
-+late_initcall(oplus_mem_zone_init);
++late_initcall(susfs_hide_modules_init);
 +
 +#endif /* SUSFS_HIDE_MODULES_NO_CTL */
-diff --git a/include/linux/oplus_mem_zone.h b/include/linux/oplus_mem_zone.h
+diff --git a/include/linux/susfs_hide_modules.h b/include/linux/susfs_hide_modules.h
 new file mode 100644
 index 000000000..0000000
 --- /dev/null
-+++ b/include/linux/oplus_mem_zone.h
-@@ -0,0 +1,67 @@
++++ b/include/linux/susfs_hide_modules.h
+@@ -0,0 +1,53 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
-+#ifndef _LINUX_OPLUS_MEM_ZONE_H
-+#define _LINUX_OPLUS_MEM_ZONE_H
++#ifndef _LINUX_SUSFS_HIDE_MODULES_H
++#define _LINUX_SUSFS_HIDE_MODULES_H
 +
 +#include <linux/types.h>
 +
@@ -1002,23 +707,16 @@ index 000000000..0000000
 +#define AS_FLAGS_SUS_PATH_STRICT 40
 +#endif
 +
-+struct vfsmount;
-+
 +#ifdef CONFIG_KSU_SUSFS
 +bool susfs_hide_module_name(const char *name);
 +bool susfs_hide_module_symbol(const char *module_name);
 +bool susfs_hide_symbol_name(const char *name);
 +
++/* priority uid filter：kernel/sys.c 与 block/ioprio.c 会调用 */
++bool susfs_prio_uid_filtered(u32 uid);
 +
 +/* 零宽字符路径拦截：fs/namei.c 的 getname_flags() 调用 */
 +bool susfs_is_zwc_bypass_path(const char *name, int len);
-+
-+/* 控制节点对非 root 隐藏：fs/proc/generic.c 的 lookup / readdir 调用 */
-+bool susfs_proc_name_hidden(const char *name, unsigned int len);
-+
-+/* 挂载前缀隐藏：fs/proc_namespace.c 的 show_* 调用 */
-+bool susfs_mount_prefix_should_hide(struct vfsmount *mnt);
-+
 +#else
 +static inline bool susfs_hide_module_name(const char *name)
 +{
@@ -1035,32 +733,25 @@ index 000000000..0000000
 +	return false;
 +}
 +
++static inline bool susfs_prio_uid_filtered(u32 uid)
++{
++	return false;
++}
 +
 +static inline bool susfs_is_zwc_bypass_path(const char *name, int len)
 +{
 +	return false;
 +}
-+
-+static inline bool susfs_proc_name_hidden(const char *name, unsigned int len)
-+{
-+	return false;
-+}
-+
-+static inline bool susfs_mount_prefix_should_hide(struct vfsmount *mnt)
-+{
-+	return false;
-+}
-+
 +#endif
 +
-+#endif /* _LINUX_OPLUS_MEM_ZONE_H */
++#endif /* _LINUX_SUSFS_HIDE_MODULES_H */
 diff --git a/fs/Makefile b/fs/Makefile
 --- a/fs/Makefile
 +++ b/fs/Makefile
 @@ -24,4 +24,5 @@
  obj-$(CONFIG_BUFFER_HEAD)	+= buffer.o mpage.o
  obj-$(CONFIG_PROC_FS)		+= proc_namespace.o
-+obj-$(CONFIG_KSU_SUSFS) += oplus_mem_zone.o
++obj-$(CONFIG_KSU_SUSFS) += susfs_hide_modules.o
  obj-$(CONFIG_LEGACY_DIRECT_IO)	+= direct-io.o
  obj-y				+= notify/
 diff --git a/kernel/module/procfs.c b/kernel/module/procfs.c
@@ -1069,7 +760,7 @@ diff --git a/kernel/module/procfs.c b/kernel/module/procfs.c
 @@ -9,3 +9,6 @@
  #include <linux/module.h>
 +#ifdef CONFIG_KSU_SUSFS
-+#include <linux/oplus_mem_zone.h>
++#include <linux/susfs_hide_modules.h>
 +#endif
  #include <linux/kallsyms.h>
  #include <linux/mutex.h>
@@ -1096,7 +787,7 @@ diff --git a/kernel/kallsyms.c b/kernel/kallsyms.c
 @@ -14,3 +14,6 @@
   */
 +#ifdef CONFIG_KSU_SUSFS
-+#include <linux/oplus_mem_zone.h>
++#include <linux/susfs_hide_modules.h>
 +#endif
  #include <linux/kallsyms.h>
  #include <linux/init.h>
@@ -1130,159 +821,124 @@ diff --git a/fs/susfs.c b/fs/susfs.c
 +++ b/fs/susfs.c
 @@ -1,2 +1,3 @@
  #include <linux/version.h>
-+#include <linux/oplus_mem_zone.h>
++#include <linux/susfs_hide_modules.h>
  #include <linux/cred.h>
-@@ -46,4 +46,6 @@
- #else
- #define SUSFS_LOGI(fmt, ...) 
- #define SUSFS_LOGE(fmt, ...) 
-+#define SUSFS_LOGI_RL(fmt, ...)
-+#define SUSFS_LOGE_RL(fmt, ...)
+@@ -189,5 +189,12 @@
+ bool susfs_is_inode_sus_path(struct inode *inode)
  #endif
-@@ -2185,6 +2185,74 @@
- 		SUSFS_LOGE("failed to create the thread susfs_priority_app_strings\n");
- 	}
- }
- 
-+/* 内核态入口：供 /proc/oplus_mem_zone 下发包名时使用（等价于 supercall 版本的 setter）
-+ * 只更新包名缓冲并触发重新解析，位图构建与 uid 解析完全复用上游实现。 */
-+int susfs_kernel_set_priority_apps(const char *apps)
-+{
-+	char *dup, *old;
-+
-+	if (!apps)
-+		return -EINVAL;
-+
-+	dup = kstrdup(apps, GFP_KERNEL);
-+	if (!dup)
-+		return -ENOMEM;
-+
-+	mutex_lock(&susfs_mutex_lock_priority_uid_filter);
-+	old = susfs_priority_app_strings;
-+	susfs_priority_app_strings = dup;
-+	mutex_unlock(&susfs_mutex_lock_priority_uid_filter);
-+	kvfree(old);
-+
-+	susfs_parse_priority_app_strings();
-+	return 0;
-+}
-+
-+/* 内核态入口：直接按 uid 列表构建位图，不经过包名解析（puid 保底路径） */
-+int susfs_kernel_set_priority_uids(const char *uids)
-+{
-+	struct susfs_priority_uid_filter_bitmap *new_bitmap, *old_bitmap = NULL;
-+	char *buf, *token, *saveptr, *end;
-+	unsigned int uid;
-+
-+	if (!uids)
-+		return -EINVAL;
-+
-+	buf = kstrdup(uids, GFP_KERNEL);
-+	if (!buf)
-+		return -ENOMEM;
-+
-+	new_bitmap = kzalloc(sizeof(*new_bitmap), GFP_KERNEL);
-+	if (!new_bitmap) {
-+		kfree(buf);
-+		return -ENOMEM;
-+	}
-+
-+	saveptr = buf;
-+	while ((token = strsep(&saveptr, ", ")) != NULL) {
-+		token = strim(token);
-+		if (!*token)
-+			continue;
-+		uid = (unsigned int)simple_strtoul(token, &end, 10);
-+		if (*end)
-+			continue;
-+		if (uid < SUSFS_UID_FILTER_MIN_UID || uid > SUSFS_UID_FILTER_MAX_UID)
-+			continue;
-+		set_bit(uid - SUSFS_UID_FILTER_MIN_UID, new_bitmap->bits);
-+	}
-+	kfree(buf);
-+
-+	mutex_lock(&susfs_mutex_lock_priority_uid_filter);
-+	old_bitmap = rcu_dereference_protected(priority_uid_filter_bitmap,
-+			lockdep_is_held(&susfs_mutex_lock_priority_uid_filter));
-+	rcu_assign_pointer(priority_uid_filter_bitmap, new_bitmap);
-+	mutex_unlock(&susfs_mutex_lock_priority_uid_filter);
-+	synchronize_rcu();
-+	if (old_bitmap)
-+		kfree_rcu(old_bitmap, rcu);
-+	return 0;
-+}
-+
- /*
-  * Lockless lookup for the getpriority/setpriority syscall path.
-@@ -803,6 +803,28 @@
- 		SUSFS_LOGE("failed to create the thread susfs_sus_path_app_strings\n");
- 	}
- }
- 
-+/* 内核态入口：sus_path uid 白名单（按包名，等价于 supercall 版本） */
-+int susfs_kernel_set_sus_path_apps(const char *apps)
-+{
-+	char *dup, *old;
-+
-+	if (!apps)
-+		return -EINVAL;
-+
-+	dup = kstrdup(apps, GFP_KERNEL);
-+	if (!dup)
-+		return -ENOMEM;
-+
-+	mutex_lock(&susfs_mutex_lock_sus_path_uid_filter);
-+	old = susfs_sus_path_app_strings;
-+	susfs_sus_path_app_strings = dup;
-+	mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
-+	kvfree(old);
-+
-+	susfs_parse_sus_path_app_strings();
-+	return 0;
-+}
-+
- /*
-  * Lockless lookup for the sus_path hiding path.
-@@ -2193,4 +2193,8 @@
- 	uid_t app_id = uid % 100000;
- 
-+	/* 隔离进程：90000~99999 不属于任何 app，一律隐藏（与原 hide_modules 行为一致） */
-+	if (app_id >= 90000 && app_id <= 99999)
-+		return true;
-+
- 	if (app_id < SUSFS_UID_FILTER_MIN_UID ||
- 		app_id > SUSFS_UID_FILTER_MAX_UID)
-@@ -2140,6 +2140,12 @@
- 	ret = susfs_parse_priority_app_names(app_strings, new_bitmap->bits, true);
- 	if (ret)
- 		goto out_restore_creds;
- 
-+	/* 一个 uid 都没解析出来时不发布，避免用空位图覆盖 puid 已填好的过滤 */
-+	if (bitmap_empty(new_bitmap->bits, SUSFS_UID_FILTER_UID_NUM)) {
-+		SUSFS_LOGE("no uid resolved, keep the existing bitmap\n");
-+		goto out_restore_creds;
-+	}
-+
- 	/*
- 	 * The old bitmap is zeroed and the newly resolved uids are mapped into
-@@ -364,8 +364,17 @@
- __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode)
  {
- 	uid_t uid = current_uid().val % 100000;
  	struct fuse_inode *fi = NULL;
- 
 +	/* strict 位：hide_modules 给自己标记的路径，对所有非 root 生效
 +	 * （上游 sus_path 只对当前进程处于 umounted 状态时生效，
 +	 *   shell / system 这类非 app 进程会绕过，这里补上） */
 +	if (inode && inode->i_mapping &&
 +	    test_bit(AS_FLAGS_SUS_PATH_STRICT, &inode->i_mapping->flags) &&
-+	    current_uid().val != 0 &&
-+	    !susfs_is_uid_allowed_for_sus_path(current_uid().val))
++	    current_uid().val != 0)
 +		return true;
+ 	if (!susfs_is_current_proc_umounted_app()) {
+diff --git a/kernel/sys.c b/kernel/sys.c
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -225,5 +225,9 @@
+ 	return error;
+ }
+ 
++#ifdef CONFIG_KSU_SUSFS
++#include <linux/susfs_hide_modules.h>
++#endif
 +
- 	if (uid < 10000) {
- 		return false;
- 	}
+ SYSCALL_DEFINE3(setpriority, int, which, int, who, int, niceval)
+ {
+@@ -259,12 +259,17 @@
+ 		do_each_pid_thread(pgrp, PIDTYPE_PGID, p) {
+ 			error = set_one_prio(p, niceval, error);
+ 		} while_each_pid_thread(pgrp, PIDTYPE_PGID, p);
+ 		read_unlock(&tasklist_lock);
+ 		break;
+ 	case PRIO_USER:
+ 		uid = make_kuid(cred->user_ns, who);
+ 		user = cred->user;
+ 		if (!who)
+ 			uid = cred->uid;
+ 		else if (!uid_eq(uid, cred->uid)) {
++#ifdef CONFIG_KSU_SUSFS
++			if (cred->uid.val >= 10000 &&
++			    susfs_prio_uid_filtered(uid.val))
++				goto out_unlock;
++#endif
+ 			user = find_user(uid);
+@@ -326,14 +326,19 @@
+ 		do_each_pid_thread(pgrp, PIDTYPE_PGID, p) {
+ 			niceval = nice_to_rlimit(task_nice(p));
+ 			if (niceval > retval)
+ 				retval = niceval;
+ 		} while_each_pid_thread(pgrp, PIDTYPE_PGID, p);
+ 		read_unlock(&tasklist_lock);
+ 		break;
+ 	case PRIO_USER:
+ 		uid = make_kuid(cred->user_ns, who);
+ 		user = cred->user;
+ 		if (!who)
+ 			uid = cred->uid;
+ 		else if (!uid_eq(uid, cred->uid)) {
++#ifdef CONFIG_KSU_SUSFS
++			if (cred->uid.val >= 10000 &&
++			    susfs_prio_uid_filtered(uid.val))
++				goto out_unlock;
++#endif
+ 			user = find_user(uid);
+diff --git a/block/ioprio.c b/block/ioprio.c
+--- a/block/ioprio.c
++++ b/block/ioprio.c
+@@ -66,4 +66,8 @@
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_KSU_SUSFS
++#include <linux/susfs_hide_modules.h>
++#endif
++
+ SYSCALL_DEFINE3(ioprio_set, int, which, int, who, int, ioprio)
+@@ -109,11 +109,20 @@
+ 		case IOPRIO_WHO_USER:
+ 			uid = make_kuid(current_user_ns(), who);
+ 			if (!uid_valid(uid))
+ 				break;
+ 			if (!who)
+ 				user = current_user();
+ 			else
++#ifdef CONFIG_KSU_SUSFS
++			{
++				if (current_uid().val >= 10000 &&
++				    susfs_prio_uid_filtered(uid.val))
++					break;
+ 				user = find_user(uid);
++			}
++#else
++				user = find_user(uid);
++#endif
+ 
+ 			if (!user)
+ 				break;
+@@ -219,9 +219,18 @@
+ 		case IOPRIO_WHO_USER:
+ 			uid = make_kuid(current_user_ns(), who);
+ 			if (!who)
+ 				user = current_user();
+ 			else
++#ifdef CONFIG_KSU_SUSFS
++			{
++				if (current_uid().val >= 10000 &&
++				    susfs_prio_uid_filtered(uid.val))
++					break;
+ 				user = find_user(uid);
++			}
++#else
++				user = find_user(uid);
++#endif
+ 
+ 			if (!user)
+ 				break;
 diff --git a/fs/namei.c b/fs/namei.c
 --- a/fs/namei.c
 +++ b/fs/namei.c
@@ -1290,7 +946,7 @@ diff --git a/fs/namei.c b/fs/namei.c
  #include <linux/wordpart.h>
  #include <linux/fs.h>
 +#ifdef CONFIG_KSU_SUSFS
-+#include <linux/oplus_mem_zone.h>
++#include <linux/susfs_hide_modules.h>
 +#endif
  #include <linux/filelock.h>
 @@ -160,9 +160,21 @@
@@ -1315,43 +971,3 @@ diff --git a/fs/namei.c b/fs/namei.c
  
  	/*
  	 * Uh-oh. We have a name that's approaching PATH_MAX. Allocate a
-diff --git a/fs/proc/generic.c b/fs/proc/generic.c
---- a/fs/proc/generic.c
-+++ b/fs/proc/generic.c
-@@ -12,4 +12,8 @@
- #include <linux/cache.h>
-+#ifdef CONFIG_KSU_SUSFS
-+#include <linux/oplus_mem_zone.h>
-+#endif
-+
- #include <linux/errno.h>
- #include <linux/time.h>
- #include <linux/proc_fs.h>
-@@ -243,6 +250,11 @@
- struct dentry *proc_lookup_de(struct inode *dir, struct dentry *dentry,
- 			      struct proc_dir_entry *de)
- {
- 	struct inode *inode;
- 
-+#ifdef CONFIG_KSU_SUSFS
-+	/* 控制节点对非 root 完全不可见（lookup 层） */
-+	if (susfs_proc_name_hidden(dentry->d_name.name, dentry->d_name.len))
-+		return ERR_PTR(-ENOENT);
-+#endif
- 	read_lock(&proc_subdir_lock);
-@@ -300,3 +316,15 @@
- 	do {
- 		struct proc_dir_entry *next;
-+#ifdef CONFIG_KSU_SUSFS
-+		/* 控制节点对非 root 从目录列举里消失（readdir 层） */
-+		if (susfs_proc_name_hidden(de->name, de->namelen)) {
-+			next = pde_subdir_next(de);
-+			de = next;
-+			if (!de) {
-+				read_unlock(&proc_subdir_lock);
-+				return 1;
-+			}
-+			continue;
-+		}
-+#endif
- 		pde_get(de);
