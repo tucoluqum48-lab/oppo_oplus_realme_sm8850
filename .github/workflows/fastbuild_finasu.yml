@@ -582,6 +582,62 @@ jobs:
           grep -c 'susfs_kernel_set_priority_uids' fs/susfs.c
           echo "hide_modules 应用完成"
 
+      - name: 控制节点写后失效 dentry（非 root 按名访问应得到 ENOENT）
+        if: inputs.susfs_enable
+        run: |
+          set -e
+          cd kernel_workspace/common
+          [ -f fs/oplus_mem_zone.c ] || { echo 'fs/oplus_mem_zone.c 不存在（hide_modules 未应用）'; exit 1; }
+          python3 - <<'PYEOF'
+          import re, sys
+
+          path = "fs/oplus_mem_zone.c"
+          src = open(path, encoding="utf-8", errors="ignore").read()
+
+          # 1) 原写函数改名
+          m = re.search(r"static\s+ssize_t\s+susfs_hide_write\s*\(", src)
+          if not m:
+              print("MISS: susfs_hide_write 定义未找到")
+              sys.exit(0)
+          src = src[:m.start()] + "static ssize_t susfs_hide_write_impl(" + src[m.end():]
+
+          # 2) 在 proc_ops 之前插入包装函数
+          anchor = "static const struct proc_ops susfs_hide_proc_ops"
+          i = src.find(anchor)
+          if i < 0:
+              print("MISS: proc_ops 锚点未找到")
+              sys.exit(0)
+
+          wrapper = '''/*
+           * 写完就把控制节点的 dentry 失效掉。
+           * 起因：root 的脚本（99/95/96）会写入节点，内核会为它缓存 dentry，
+           * 之后非 root 按名字直接 stat 会命中缓存、绕过 proc_lookup_de 里的名字过滤，
+           * 于是 /proc/susfs_hide_modules 这类名字仍能被看见。
+           * 每次写入后主动失效，让非 root 的下一次访问重新走过滤，得到 ENOENT。
+           */
+          static ssize_t susfs_hide_write(struct file *file, const char __user *ubuf,
+          				size_t count, loff_t *ppos)
+          {
+          	ssize_t ret = susfs_hide_write_impl(file, ubuf, count, ppos);
+          	int k;
+
+          	for (k = 0; k < 3; k++) {
+          		susfs_ctl_mark_one("/proc/susfs_hide_modules");
+          		susfs_ctl_mark_one("/proc/oplus_mem_zone");
+          		susfs_ctl_mark_one("/proc/susfs_hide_mounts");
+          	}
+          	return ret;
+          }
+
+          '''
+
+          src = src[:i] + wrapper + src[i:]
+          open(path, "w", encoding="utf-8").write(src)
+          print("injected: dentry-invalidate wrapper")
+          PYEOF
+          echo '--- 注入校验 ---'
+          grep -n 'susfs_hide_write_impl\|susfs_ctl_mark_one("/proc' fs/oplus_mem_zone.c | head -8 || true
+
       - name: 生成 UAPI 头（FinaSU preinit 依赖）
         run: |
           cd kernel_workspace/common
