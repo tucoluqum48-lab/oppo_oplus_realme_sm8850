@@ -277,7 +277,8 @@ jobs:
           # 支持分支与标签：先按分支拉，404 再按标签拉（v2.0.0 这类是 tag）
           curl -LSsf "https://raw.githubusercontent.com/LyraVoid/FinaSU/refs/heads/${FINASU_REF}/kernel/setup.sh" -o /tmp/finasu_setup.sh \
             || curl -LSsf "https://raw.githubusercontent.com/LyraVoid/FinaSU/refs/tags/${FINASU_REF}/kernel/setup.sh" -o /tmp/finasu_setup.sh \
-            || { echo "无法获取 setup.sh（ref=${FINASU_REF}）"; exit 1; }
+            || curl -LSsf "https://raw.githubusercontent.com/LyraVoid/FinaSU/${FINASU_REF}/kernel/setup.sh" -o /tmp/finasu_setup.sh \
+            || { echo "无法获取 setup.sh（ref=${FINASU_REF}：分支/标签/提交 SHA 都不存在）"; exit 1; }
           ( cd ./common && sh /tmp/finasu_setup.sh "${FINASU_REF}" ) || { echo "FinaSU setup 失败"; exit 1; }
 
           echo "=== 集成结果 ==="
