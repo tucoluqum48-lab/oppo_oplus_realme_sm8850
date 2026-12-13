@@ -582,61 +582,71 @@ jobs:
           grep -c 'susfs_kernel_set_priority_uids' fs/susfs.c
           echo "hide_modules 应用完成"
 
-      - name: 控制节点写后失效 dentry（非 root 按名访问应得到 ENOENT）
+      - name: 扩大 uid 过滤范围（多用户归一 + 隔离进程一律隐藏）
         if: inputs.susfs_enable
         run: |
           set -e
           cd kernel_workspace/common
-          [ -f fs/oplus_mem_zone.c ] || { echo 'fs/oplus_mem_zone.c 不存在（hide_modules 未应用）'; exit 1; }
           python3 - <<'PYEOF'
-          import re, sys
+          import re
 
-          path = "fs/oplus_mem_zone.c"
-          src = open(path, encoding="utf-8", errors="ignore").read()
+          EXT_FUNC = '''
+          #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+          extern bool susfs_is_priority_uid_filtered(uid_t uid);
 
-          # 1) 原写函数改名
-          m = re.search(r"static\s+ssize_t\s+susfs_hide_write\s*\(", src)
-          if not m:
-              print("MISS: susfs_hide_write 定义未找到")
-              sys.exit(0)
-          src = src[:m.start()] + "static ssize_t susfs_hide_write_impl(" + src[m.end():]
-
-          # 2) 在 proc_ops 之前插入包装函数
-          anchor = "static const struct proc_ops susfs_hide_proc_ops"
-          i = src.find(anchor)
-          if i < 0:
-              print("MISS: proc_ops 锚点未找到")
-              sys.exit(0)
-
-          wrapper = '''/*
-           * 写完就把控制节点的 dentry 失效掉。
-           * 起因：root 的脚本（99/95/96）会写入节点，内核会为它缓存 dentry，
-           * 之后非 root 按名字直接 stat 会命中缓存、绕过 proc_lookup_de 里的名字过滤，
-           * 于是 /proc/susfs_hide_modules 这类名字仍能被看见。
-           * 每次写入后主动失效，让非 root 的下一次访问重新走过滤，得到 ENOENT。
+          /*
+           * 扩大 uid 过滤覆盖面（对齐 hma-uidfake）：
+           *   1. 多用户 / 分身：uid 先按用户段归一（%100000）再查名单
+           *   2. 隔离进程 90000-99999：一律视为隐藏
+           *      （等价于"隔离子进程继承父应用的隐藏规则"）
+           * 上游 susfs_is_priority_uid_filtered() 只认 10000-19999，这里在调用点扩展。
            */
-          static ssize_t susfs_hide_write(struct file *file, const char __user *ubuf,
-          				size_t count, loff_t *ppos)
+          bool susfs_hide_uid_filtered_ext(u32 uid)
           {
-          	ssize_t ret = susfs_hide_write_impl(file, ubuf, count, ppos);
-          	int k;
+          	u32 n = uid % 100000u;              /* 丢掉用户段，回到主用户 uid 空间 */
 
-          	for (k = 0; k < 3; k++) {
-          		susfs_ctl_mark_one("/proc/susfs_hide_modules");
-          		susfs_ctl_mark_one("/proc/oplus_mem_zone");
-          		susfs_ctl_mark_one("/proc/susfs_hide_mounts");
-          	}
-          	return ret;
+          	if (n >= 90000u && n <= 99999u)     /* 隔离进程 */
+          		return true;
+
+          	return susfs_is_priority_uid_filtered((uid_t)n);
           }
-
+          #else
+          bool susfs_hide_uid_filtered_ext(u32 uid)
+          {
+          	return false;
+          }
+          #endif
           '''
 
-          src = src[:i] + wrapper + src[i:]
-          open(path, "w", encoding="utf-8").write(src)
-          print("injected: dentry-invalidate wrapper")
+          def patch_callsite(path, call_re):
+              s = open(path, encoding='utf-8', errors='ignore').read()
+              n = len(re.findall(call_re, s))
+              if n == 0:
+                  print('MISS call in %s' % path)
+                  return 0
+              s = re.sub(call_re, 'susfs_hide_uid_filtered_ext(uid.val)', s)
+              anchor = 'extern bool susfs_is_priority_uid_filtered(uid_t uid);'
+              decl = 'extern bool susfs_hide_uid_filtered_ext(u32 uid);'
+              if anchor in s and decl not in s:
+                  s = s.replace(anchor, anchor + '\n' + decl, 1)
+              open(path, 'w', encoding='utf-8').write(s)
+              return n
+
+          p = 'fs/oplus_mem_zone.c'
+          s = open(p, encoding='utf-8', errors='ignore').read()
+          if 'susfs_hide_uid_filtered_ext' not in s:
+              open(p, 'w', encoding='utf-8').write(s + '\n' + EXT_FUNC)
+              print('APPEND ext function')
+
+          a = patch_callsite('kernel/sys.c', r'susfs_is_priority_uid_filtered\(uid\.val\)')
+          b = patch_callsite('block/ioprio.c', r'susfs_is_priority_uid_filtered\(uid\.val\)')
+          print('patched calls: sys.c=%d ioprio.c=%d' % (a, b))
+          if a + b < 4:
+              print('::warning::调用点少于 4 个（上游结构可能变了）')
           PYEOF
-          echo '--- 注入校验 ---'
-          grep -n 'susfs_hide_write_impl\|susfs_ctl_mark_one("/proc' fs/oplus_mem_zone.c | head -8 || true
+          echo '--- 校验 ---'
+          grep -n 'susfs_hide_uid_filtered_ext' kernel/sys.c block/ioprio.c | head -6 || true
+          grep -c 'susfs_hide_uid_filtered_ext' fs/oplus_mem_zone.c || true
 
       - name: 生成 UAPI 头（FinaSU preinit 依赖）
         run: |
