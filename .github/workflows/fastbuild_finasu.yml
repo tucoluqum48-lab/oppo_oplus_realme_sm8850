@@ -11,11 +11,11 @@ env:
 on:
   workflow_dispatch:
     inputs:
-      prio_hooks:
-        description: '四处 PRIO_USER 插桩开关（on=启用过滤，off=全部注释掉做实验）'
+      prio_sites:
+        description: '保留哪些 PRIO_USER 插桩：all / getpriority / getpriority,setpriority / ioprio_get / ioprio_set / none'
         required: true
         type: string
-        default: 'on'
+        default: 'all'
       isolated_hide:
         description: '隔离进程(90000-99999)段是否一律隐藏（true=隐藏，false=只按名单过滤）'
         required: true
@@ -666,38 +666,77 @@ jobs:
           grep -n 'susfs_hide_uid_filtered_ext' kernel/sys.c block/ioprio.c | head -6 || true
           grep -c 'susfs_hide_uid_filtered_ext' fs/oplus_mem_zone.c || true
 
-      - name: 四处 PRIO_USER 插桩开关（prio_hooks=off 时整段注释，用于实验）
-        if: inputs.susfs_enable && inputs.prio_hooks == 'off'
+      - name: PRIO_USER 插桩站点选择（prio_sites）
+        if: inputs.susfs_enable
+        env:
+          PRIO_SITES: ${{ inputs.prio_sites }}
         run: |
           set -e
           cd kernel_workspace/common
+          echo "PRIO_SITES=$PRIO_SITES"
           python3 - <<'PYEOF'
-          import re
+          import re, os
 
-          def neutralise(path):
-              src = open(path, encoding="utf-8", errors="ignore").read()
-              count = [0]
-              rx = re.compile(
-                  r'(?P<i1>[ \t]*)if \([^\n]*(?:susfs_hide_uid_filtered_ext|susfs_is_priority_uid_filtered)\(uid\.val\)\)\n'
-                  r'(?P<i2>[ \t]*)(?P<stmt>goto out_unlock;|return -ESRCH;|break;)', re.M)
-              def repl(m):
-                  count[0] += 1
-                  return (f"{m.group('i1')}/* PRIO_HOOKS_OFF */\n"
-                          f"{m.group('i2')}/* {m.group('stmt')} */")
-              src = rx.sub(repl, src)
-              open(path, "w", encoding="utf-8").write(src)
-              return count[0]
+          SITES = {
+              'kernel/sys.c': [('getpriority', 'return -ESRCH;'), ('setpriority', 'goto out_unlock;')],
+              'block/ioprio.c': [('ioprio_get', 'break;'), ('ioprio_set', 'break;')],
+          }
 
-          a = neutralise("kernel/sys.c")
-          b = neutralise("block/ioprio.c")
-          print("prio hooks disabled: sys.c=%d ioprio.c=%d" % (a, b))
-          if a + b < 4:
-              print("::warning::预期 4 处，实际 %d 处" % (a + b))
+          want = (os.environ.get('PRIO_SITES') or 'all').strip()
+          if want in ('all', '*', ''):
+              enabled = None
+          elif want == 'none':
+              enabled = set()
           else:
-              print("校验通过：4 处已注释")
+              enabled = {x.strip() for x in want.split(',') if x.strip()}
+
+          def func_span(src, fname):
+              m = re.search(r'SYSCALL_DEFINE[0-9]+\(\s*' + re.escape(fname) + r'\b', src)
+              if not m:
+                  return None
+              i = src.index('{', m.end())
+              depth, j = 0, i
+              while j < len(src):
+                  if src[j] == '{':
+                      depth += 1
+                  elif src[j] == '}':
+                      depth -= 1
+                      if depth == 0:
+                          return (i, j)
+                  j += 1
+              return None
+
+          total = 0
+          for path, sites in SITES.items():
+              if not os.path.exists(path):
+                  print('MISS', path); continue
+              out = open(path, encoding='utf-8', errors='ignore').read()
+              for fname, stmt in sites:
+                  span = func_span(out, fname)
+                  if not span:
+                      print('  %s: 未找到函数体' % fname); continue
+                  a, b = span
+                  body = out[a:b]
+                  rx = re.compile(
+                      r'(?P<i1>[ \t]*)if \([^\n]*(?:susfs_hide_uid_filtered_ext|susfs_is_priority_uid_filtered)\(uid\.val\)\)\n'
+                      r'(?P<i2>[ \t]*)(?P<stmt>' + re.escape(stmt) + r')')
+                  if enabled is not None and fname not in enabled:
+                      new_body, n = rx.subn(
+                          lambda m, f=fname: "%s/* PRIO_SITE_OFF:%s */\n%s/* %s */"
+                          % (m.group('i1'), f, m.group('i2'), m.group('stmt')), body)
+                      if n:
+                          out = out[:a] + new_body + out[b:]
+                          total += n
+                          print('  注释 %s (%d 处)' % (fname, n))
+                  else:
+                      if rx.search(body):
+                          print('  保留 %s' % fname)
+              open(path, 'w', encoding='utf-8').write(out)
+          print('PRIO_SITES=%s 完成（注释 %d 处）' % (want, total))
           PYEOF
-          echo '--- 校验 ---'
-          grep -n 'PRIO_HOOKS_OFF' kernel/sys.c block/ioprio.c | head -8 || true
+          echo '--- 校验：各站点状态 ---'
+          grep -n 'PRIO_SITE_OFF' kernel/sys.c block/ioprio.c | head -8 || true
+          echo "生效调用总数: $(grep -c 'susfs_hide_uid_filtered_ext(uid.val)' kernel/sys.c block/ioprio.c | awk -F: '{s+=$2} END{print s}')"
 
       - name: 生成 UAPI 头（FinaSU preinit 依赖）
         run: |
