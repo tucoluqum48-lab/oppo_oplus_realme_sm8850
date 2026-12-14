@@ -11,6 +11,11 @@ env:
 on:
   workflow_dispatch:
     inputs:
+      ksym_filter:
+        description: 'kallsyms 符号名过滤（ksu/kernelsu/susfs）：on / off'
+        required: true
+        type: string
+        default: 'on'
       hide_mode:
         description: '命中过滤时的返回值：esrch=报告不存在（原行为）/ spoof=伪造正常值（看起来存在）'
         required: true
@@ -815,7 +820,7 @@ jobs:
           grep -n 'SPOOF:' kernel/sys.c block/ioprio.c | head -8 || true
 
       - name: 隐藏 kallsyms 里的 ksu/kernelsu/susfs 符号名（仅 app 域）
-        if: inputs.susfs_enable
+        if: inputs.susfs_enable && inputs.ksym_filter == 'on'
         run: |
           set -e
           cd kernel_workspace/common
