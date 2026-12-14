@@ -11,6 +11,11 @@ env:
 on:
   workflow_dispatch:
     inputs:
+      isolated_hide:
+        description: '隔离进程(90000-99999)段是否一律隐藏（true=隐藏，false=只按名单过滤）'
+        required: true
+        type: string
+        default: 'true'
       finasu_ref:
         description: 'FinaSU 源码 ref（默认 dev：上游发布所在分支，等同最新版；可填精确 tag 如 v2.0.0 固定版本）'
         required: true
@@ -583,15 +588,20 @@ jobs:
           grep -c 'susfs_kernel_set_priority_uids' fs/susfs.c
           echo "hide_modules 应用完成"
 
-      - name: 扩大 uid 过滤范围（多用户归一 + 隔离进程一律隐藏）
+      - name: 扩大 uid 过滤范围（多用户归一 + 隔离进程隐藏开关）
         if: inputs.susfs_enable
+        env:
+          ISOLATED_HIDE_ON: ${{ inputs.isolated_hide == 'true' && '1' || '0' }}
         run: |
           set -e
+          echo "ISOLATED_HIDE_ON=$ISOLATED_HIDE_ON"
           cd kernel_workspace/common
           python3 - <<'PYEOF'
           import re
 
-          EXT_FUNC = '''
+          import os
+          _iso = os.environ.get('ISOLATED_HIDE_ON') == '1'
+          EXT_FUNC = ('#define ISOLATED_HIDE_ON 1\n' if _iso else '') + '''
           #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
           extern bool susfs_is_priority_uid_filtered(uid_t uid);
 
@@ -606,8 +616,10 @@ jobs:
           {
           	u32 n = uid % 100000u;              /* 丢掉用户段，回到主用户 uid 空间 */
 
-          	if (n >= 90000u && n <= 99999u)     /* 隔离进程 */
+          #ifdef ISOLATED_HIDE_ON
+          	if (n >= 90000u && n <= 99999u)     /* 隔离进程（可开关） */
           		return true;
+          #endif
 
           	return susfs_is_priority_uid_filtered((uid_t)n);
           }
