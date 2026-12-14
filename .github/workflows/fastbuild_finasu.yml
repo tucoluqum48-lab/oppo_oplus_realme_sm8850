@@ -649,6 +649,39 @@ jobs:
           grep -n 'susfs_hide_uid_filtered_ext' kernel/sys.c block/ioprio.c | head -6 || true
           grep -c 'susfs_hide_uid_filtered_ext' fs/oplus_mem_zone.c || true
 
+      - name: 【实验】注释全部 PRIO_USER 插桩（验证 Fgetpriority 是否由此产生）
+        if: inputs.susfs_enable
+        run: |
+          set -e
+          cd kernel_workspace/common
+          python3 - <<'PYEOF'
+          import re
+
+          def neutralise(path):
+              src = open(path, encoding="utf-8", errors="ignore").read()
+              count = [0]
+              rx = re.compile(
+                  r'(?P<i1>[ \t]*)if \([^\n]*(?:susfs_hide_uid_filtered_ext|susfs_is_priority_uid_filtered)\(uid\.val\)\)\n'
+                  r'(?P<i2>[ \t]*)(?P<stmt>goto out_unlock;|return -ESRCH;|break;)', re.M)
+              def repl(m):
+                  count[0] += 1
+                  return (f"{m.group('i1')}/* NEUTRALISED: prio uid filter off */\n"
+                          f"{m.group('i2')}/* {m.group('stmt')} */")
+              src = rx.sub(repl, src)
+              open(path, "w", encoding="utf-8").write(src)
+              return count[0]
+
+          a = neutralise("kernel/sys.c")
+          b = neutralise("block/ioprio.c")
+          print("neutralised prio hooks: sys.c=%d ioprio.c=%d" % (a, b))
+          if a + b < 4:
+              print("::warning::预期 4 处，实际 %d 处" % (a + b))
+          else:
+              print("校验通过：4 处全部注释")
+          PYEOF
+          echo '--- 校验 ---'
+          grep -n 'NEUTRALISED' kernel/sys.c block/ioprio.c | head -6 || true
+
       - name: 生成 UAPI 头（FinaSU preinit 依赖）
         run: |
           cd kernel_workspace/common
