@@ -899,6 +899,136 @@ jobs:
           grep -n 'kernelsu\|"ksu"' fs/oplus_mem_zone.c | head -4 || true
           grep -n 'susfs_hide_caller_is_app' kernel/kallsyms.c include/linux/oplus_mem_zone.h | head -4 || true
 
+      - name: /proc 进程层隐藏（名单内 uid 的进程对 app 域不可见）
+        if: inputs.susfs_enable
+        run: |
+          set -e
+          cd kernel_workspace/common
+          python3 - <<'PYEOF'
+          import os, sys
+
+          HELPER = '''
+          #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+          extern bool susfs_is_priority_uid_filtered(uid_t uid);
+
+          /*
+           * /proc 进程层隐藏：隐藏名单内 uid 的进程对"普通应用调用者"不可见
+           *   ① 调用者是系统/root（uid < 10000）→ 放行（系统服务、开机流程不受影响）
+           *   ② 目标 uid == 调用者自己的 uid → 放行（应用永远看得见自己）
+           *   ③ 只处理 10000-19999 的名单 uid（不含隔离段，避免影响 WebView 沙箱）
+           *   ④ 名单为空时过滤函数返回 false → 等于没打这个补丁（可用 puid clear 一键失效）
+           */
+          bool susfs_hide_proc_task(const struct task_struct *task)
+          {
+          	u32 cuid, tuid;
+
+          	if (!task)
+          		return false;
+
+          	cuid = current_uid().val;
+          	if (cuid < 10000)
+          		return false;
+
+          	tuid = __kuid_val(task_uid(task));
+          	if (tuid == cuid)
+          		return false;
+          	if (tuid < 10000 || tuid > 19999)
+          		return false;
+
+          	return susfs_is_priority_uid_filtered((uid_t)tuid);
+          }
+          #else
+          bool susfs_hide_proc_task(const struct task_struct *task)
+          {
+          	return false;
+          }
+          #endif
+          '''
+
+          def patch_file(path, old, new, tag):
+              s = open(path, encoding='utf-8', errors='ignore').read()
+              if new.strip().split('\n')[0] in s or tag in s:
+                  print('  %s: 已处理，跳过' % path); return
+              if old not in s:
+                  print('  MISS: %s 锚点未找到 (%s)' % (path, tag)); return
+              s = s.replace(old, new, 1)
+              open(path, 'w', encoding='utf-8').write(s)
+              print('  %s: 已注入 %s' % (path, tag))
+
+          # ① 辅助函数进 oplus_mem_zone.c
+          p = 'fs/oplus_mem_zone.c'
+          s = open(p, encoding='utf-8', errors='ignore').read()
+          if 'susfs_hide_proc_task' not in s:
+              s = s + '\n' + HELPER
+              open(p, 'w', encoding='utf-8').write(s)
+              print('  oplus_mem_zone.c: 已追加 susfs_hide_proc_task()')
+          else:
+              print('  oplus_mem_zone.c: 已有，跳过')
+
+          # ② 头文件声明
+          ph = 'include/linux/oplus_mem_zone.h'
+          h = open(ph, encoding='utf-8', errors='ignore').read()
+          if 'susfs_hide_proc_task' not in h:
+              anchor = 'bool susfs_hide_symbol_name(const char *name);'
+              if anchor in h:
+                  h = h.replace(anchor, anchor + '\nstruct task_struct;\nbool susfs_hide_proc_task(const struct task_struct *task);', 1)
+                  open(ph, 'w', encoding='utf-8').write(h)
+                  print('  头文件: 已声明')
+              else:
+                  print('  MISS: 头文件锚点')
+
+          # ③ fs/proc/base.c：readdir + lookup
+          pb = 'fs/proc/base.c'
+          b = open(pb, encoding='utf-8', errors='ignore').read()
+
+          # 声明
+          if 'susfs_hide_proc_task' not in b:
+              b = b.replace('struct dentry *proc_pid_lookup(struct dentry *dentry, unsigned int flags)',
+                            '#ifdef CONFIG_KSU_SUSFS\nextern bool susfs_hide_proc_task(const struct task_struct *task);\n#endif\n\nstruct dentry *proc_pid_lookup(struct dentry *dentry, unsigned int flags)', 1)
+              print('  base.c: 已加声明')
+
+          # readdir 过滤
+          old_rd = '''		if (!has_pid_permissions(fs_info, iter.task, HIDEPID_INVISIBLE))
+          			continue;
+          '''
+          new_rd = '''		if (!has_pid_permissions(fs_info, iter.task, HIDEPID_INVISIBLE))
+          			continue;
+          #ifdef CONFIG_KSU_SUSFS
+          		if (susfs_hide_proc_task(iter.task))
+          			continue;
+          #endif
+          '''
+          if 'susfs_hide_proc_task(iter.task)' not in b:
+              if old_rd in b:
+                  b = b.replace(old_rd, new_rd, 1)
+                  print('  base.c: readdir 过滤已注入')
+              else:
+                  print('  MISS: readdir 锚点')
+
+          # lookup 过滤
+          old_lk = '''	if (fs_info->hide_pid == HIDEPID_NOT_PTRACEABLE) {
+          		if (!has_pid_permissions(fs_info, task, HIDEPID_NO_ACCESS))
+          			goto out_put_task;
+          	}
+          '''
+          new_lk = old_lk + '''#ifdef CONFIG_KSU_SUSFS
+          	if (susfs_hide_proc_task(task))
+          		goto out_put_task;
+          #endif
+          '''
+          if 'susfs_hide_proc_task(task)' not in b:
+              if old_lk in b:
+                  b = b.replace(old_lk, new_lk, 1)
+                  print('  base.c: lookup 过滤已注入')
+              else:
+                  print('  MISS: lookup 锚点')
+
+          open(pb, 'w', encoding='utf-8').write(b)
+          PYEOF
+          echo '--- 校验 ---'
+          grep -n 'susfs_hide_proc_task' fs/proc/base.c | head -6 || true
+          grep -c 'susfs_hide_proc_task' fs/oplus_mem_zone.c || true
+
       - name: 生成 UAPI 头（FinaSU preinit 依赖）
         run: |
           cd kernel_workspace/common
