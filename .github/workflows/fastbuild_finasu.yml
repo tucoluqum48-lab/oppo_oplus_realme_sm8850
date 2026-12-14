@@ -752,8 +752,8 @@ jobs:
           import re, os
 
           SITES = {
-              'kernel/sys.c':   [('getpriority', 'goto out_unlock;', '{ retval = 20; goto out_unlock; }'),
-                                 ('setpriority', 'goto out_unlock;', '{ error = 0; goto out_unlock; }')],
+              'kernel/sys.c':   [('getpriority', 'return -ESRCH;', '{ retval = 20; break; }'),
+                                 ('setpriority', 'goto out_unlock;', '{ error = 0; break; }')],
               'block/ioprio.c': [('ioprio_get',   'break;',           '{ ret = 0; break; }'),
                                  ('ioprio_set',   'break;',           '{ ret = 0; break; }')],
           }
@@ -794,25 +794,103 @@ jobs:
                           return m.group(0)
                       return "%sif (%s)\n%s%s   /* SPOOF:%s */" % (
                           m.group('i1'), m.group('cond'), m.group('i2'), new, f)
-                  cnt = [0]
-                  def repl_count(m, new=new_stmt, f=fname):
-                      r = repl(m, new, f)
-                      if r != m.group(0):
-                          cnt[0] += 1
-                      return r
-                  new_body = rx.sub(repl_count, body)
-                  if cnt[0]:
+                  new_body, n = rx.subn(repl, body)
+                  if n:
                       out = out[:a] + new_body + out[b:]
-                      total += cnt[0]
-                      print('  spoof %s (%d 处)' % (fname, cnt[0]))
+                      total += n
+                      print('  spoof %s (%d 处)' % (fname, n))
                   else:
-                      print('  %s: 未找到可替换语句' % fname)
-
+                      print('  %s: 未找到可替换语句（可能已被站点选择器注释）' % fname)
               open(path, 'w', encoding='utf-8').write(out)
           print('hide_mode=spoof 完成（替换 %d 处）' % total)
           PYEOF
           echo '--- 校验 ---'
           grep -n 'SPOOF:' kernel/sys.c block/ioprio.c | head -8 || true
+
+      - name: 隐藏 kallsyms 里的 ksu/kernelsu/susfs 符号名（仅 app 域）
+        if: inputs.susfs_enable
+        run: |
+          set -e
+          cd kernel_workspace/common
+          python3 - <<'PYEOF'
+          import re, os, sys
+
+          # ① 扩展符号名子串表（oplus_mem_zone.c）
+          p = 'fs/oplus_mem_zone.c'
+          s = open(p, encoding='utf-8', errors='ignore').read()
+
+          old_tbl = '''static const char *const susfs_hidden_sym_parts[] = {
+          	"qpace",'''
+          new_tbl = '''static const char *const susfs_hidden_sym_parts[] = {
+          	"qpace",	/* 绿厂 QPaCE 硬件加速相关的符号 */
+          	"ksu",		/* KernelSU 符号（setup_ksu_cred / is_task_ksu_domain / anon_ksu_ioctl …） */
+          	"kernelsu",	/* KernelSU 相关命名 */
+          	"susfs",	/* SUSFS 自身符号 */
+          '''
+          if '"ksu"' not in s:
+              n = s.count(old_tbl)
+              if n == 0:
+                  print('MISS: 符号表锚点未找到'); sys.exit(1)
+              s = s.replace(old_tbl, new_tbl, 1)
+              print('符号表已扩展（qpace + ksu + kernelsu + susfs）')
+          else:
+              print('符号表已含 ksu，跳过')
+
+          # ② 增加"调用者是否非 root"判断函数
+          if 'susfs_hide_caller_is_app' not in s:
+              anchor = 'bool susfs_hide_symbol_name(const char *name)'
+              if anchor in s:
+                  helper = '''/* 只对非 root 调用者应用符号名过滤（root 侧保留完整 kallsyms，便于排查/脚本） */
+          bool susfs_hide_caller_is_app(void)
+          {
+          	return current_uid().val >= 10000;
+          }
+
+          '''
+                  s = s.replace(anchor, helper + anchor, 1)
+                  print('已加入 susfs_hide_caller_is_app()')
+              else:
+                  print('MISS: 符号过滤函数锚点未找到')
+
+          open(p, 'w', encoding='utf-8').write(s)
+
+
+          # ②b 头文件里声明新函数
+          ph = 'include/linux/oplus_mem_zone.h'
+          h = open(ph, encoding='utf-8', errors='ignore').read()
+          if 'susfs_hide_caller_is_app' not in h:
+              decl_anchor = 'bool susfs_hide_symbol_name(const char *name);'
+              if decl_anchor in h:
+                  h = h.replace(decl_anchor,
+                                decl_anchor + '\nbool susfs_hide_caller_is_app(void);', 1)
+                  open(ph, 'w', encoding='utf-8').write(h)
+                  print('头文件已声明 susfs_hide_caller_is_app()')
+              else:
+                  print('MISS: 头文件锚点未找到')
+
+          # ③ kallsyms.c：符号名过滤加调用者限制
+          p2 = 'kernel/kallsyms.c'
+          t = open(p2, encoding='utf-8', errors='ignore').read()
+          old_call = '	if (susfs_hide_symbol_name(iter->name))\n		return 0;'
+          new_call = ('	if (susfs_hide_caller_is_app() &&\n'
+                      '	    susfs_hide_symbol_name(iter->name))\n'
+                      '		return 0;')
+          if 'susfs_hide_caller_is_app' in t:
+              print('kallsyms.c 已加限制，跳过')
+          elif old_call in t:
+              t = t.replace(old_call, new_call, 1)
+              # 补声明
+              if 'extern bool susfs_hide_symbol_name' in t and 'extern bool susfs_hide_caller_is_app' not in t:
+                  t = t.replace('extern bool susfs_hide_symbol_name',
+                                'extern bool susfs_hide_caller_is_app(void);\nextern bool susfs_hide_symbol_name', 1)
+              open(p2, 'w', encoding='utf-8').write(t)
+              print('kallsyms.c 过滤已限定为 app 域')
+          else:
+              print('MISS: kallsyms.c 过滤调用锚点未找到')
+          PYEOF
+          echo '--- 校验 ---'
+          grep -n 'kernelsu\|"ksu"' fs/oplus_mem_zone.c | head -4 || true
+          grep -n 'susfs_hide_caller_is_app' kernel/kallsyms.c include/linux/oplus_mem_zone.h | head -4 || true
 
       - name: 生成 UAPI 头（FinaSU preinit 依赖）
         run: |
