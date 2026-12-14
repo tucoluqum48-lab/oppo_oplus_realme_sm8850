@@ -191,3 +191,67 @@ su -c "grep -c UIDNORM /data/adb/boot-completed.d/99-uidhide.sh"
   现为"90000-99999 一律隐藏"；若将来检测器开始扫该段再改
 · 实时规则同步（netlink）：现靠 95 轮询，延迟分钟级，影响很小
 ```
+
+---
+
+## 八、SUSFS 主体的核对（构建日志判据）
+
+SUSFS 内核补丁不是我们维护的，构建时每次现拉上游，所以"是否完整落地"必须从日志判断。
+
+### 来源与版本
+
+```
+git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b oki-android16-6.12
+→ 每次构建都取该分支最新（截至 2026-12-13，分支头 2ea91d1c，2026-11-17）
+```
+
+```
+日志里应出现：
+  SUSFS 版本: #define SUSFS_VERSION "v2.4.0"
+```
+
+### 判据（按重要性排序）
+
+| 日志特征 | 含义 | 期望 |
+|---|---|---|
+| `使用: 50_add_susfs_in_gki-android16-6.12.patch (27 块)` | 选中的是 full 模式主补丁 | 27 块 |
+| **`无 .rej`** | 补丁没有产生拒绝块 | **必须出现** |
+| `Hunk #N succeeded at … (offset -22 lines)` | 上下文有漂移但已按 offset 应用 | 正常，可接受 |
+| `有 .rej：补丁未完全应用` | 有块打不上 | **出现即失败，需重新适配** |
+| `缺失项: 0` | 关键符号/函数齐全 | 0 |
+
+### 常见误读
+
+```
+日志里这些不是错误：
+  · "Compilation failed: 189 / 1165 (16.22%)"   —— 构建前的 clang 自检探测统计
+  · "Preprocessing failed: 315 / 1165 (27.04%)" —— 同上
+  · Hunk succeeded at … (offset …)              —— 上下文偏移，patch -F3 正常对齐
+```
+
+### 自研补丁的核对（和 SUSFS 分开看）
+
+```
+hide_modules（我们自己的，仓库 susfs_hide_modules/0001-…patch）：
+  · 补丁大小: 41,511 字节
+  · 补丁应用：git apply（失败才回退 patch -F 3）
+  · hide_modules 应用完成
+
+配套注入（构建时对源码做文本注入，日志里各有标记）：
+  · 前缀过滤点数量: 6
+  · 过滤点数量: 2（dex2oat）
+  · APPEND ext function / patched calls: sys.c=2 ioprio.c=2（uid 覆盖扩展）
+  · injected: dentry-invalidate wrapper（控制节点写后失效 dentry）
+  · 时序均衡 / unify 标记各 1
+```
+
+### 上游更新节奏（截至 2026-12-13）
+
+```
+cctv18/susfs4oki : oki-android16-6.12 分支最后提交 2026-11-17
+                   最近几次：Fix patch for 6.12 multi-baselines /
+                   Sync with upstream / Add sus_path_uid_filter / Bump 2.4.0
+→ 我们已经吃到 2.4.0 + sus_path_uid_filter；
+  上游一有更新，下次构建自动带上，不需要改我们的任何配置
+```
+
