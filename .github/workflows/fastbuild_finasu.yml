@@ -11,6 +11,11 @@ env:
 on:
   workflow_dispatch:
     inputs:
+      entry_hook:
+        description: '入口级 PRIO_USER 过滤（对齐 KPM 钩子层级）：on / off'
+        required: true
+        type: string
+        default: 'off'
       ksym_filter:
         description: 'kallsyms 符号名过滤（ksu/kernelsu/susfs）：on / off'
         required: true
@@ -818,6 +823,75 @@ jobs:
           PYEOF
           echo '--- 校验 ---'
           grep -n 'SPOOF:' kernel/sys.c block/ioprio.c | head -8 || true
+
+      - name: 入口级 PRIO_USER 过滤（entry_hook=on 时，把过滤从函数体内挪到函数入口）
+        if: inputs.susfs_enable && inputs.entry_hook == 'on'
+        run: |
+          set -e
+          cd kernel_workspace/common
+          python3 - <<'PYEOF'
+          import re, os, sys
+
+          P = 'kernel/sys.c'
+          s = open(P, encoding='utf-8', errors='ignore').read()
+
+          def func_span(src, fname):
+              m = re.search(r'SYSCALL_DEFINE[0-9]+\(\s*' + re.escape(fname) + r'\b', src)
+              if not m:
+                  return None
+              i = src.index('{', m.end())
+              depth, j = 0, i
+              while j < len(src):
+                  if src[j] == '{':
+                      depth += 1
+                  elif src[j] == '}':
+                      depth -= 1
+                      if depth == 0:
+                          return (i, j)
+                  j += 1
+              return None
+
+          if 'SUSFS_ENTRY_HOOK_DONE' in s:
+              print('入口级钩子已存在，跳过'); sys.exit(0)
+
+          span = func_span(s, 'getpriority')
+          if not span:
+              print('MISS: 未找到 getpriority 函数体'); sys.exit(1)
+          a, b = span
+          body = s[a:b]
+
+          # ① 注释掉原有的 PRIO_USER 分支内插桩
+          rx_hook = re.compile(
+              r'(?P<i1>[ \t]*)if \(cred->uid\.val >= 10000 && (susfs_hide_uid_filtered_ext|susfs_is_priority_uid_filtered)\(uid\.val\)\)\n'
+              r'(?P<i2>[ \t]*)(?P<stmt>goto out_unlock;|return -ESRCH;)')
+          new_body, n = rx_hook.subn(
+              lambda m: f"{m.group('i1')}/* ENTRY_MODE: in-body hook removed */\n{m.group('i2')}/* {m.group('stmt')} */",
+              body)
+          print('  注释原体内钩子: %d 处' % n)
+
+          # ② 在 EINVAL 检查之后插入入口级过滤
+          anchor = '\tif (which > PRIO_USER || which < PRIO_PROCESS)\n\t\treturn -EINVAL;\n'
+          if anchor not in new_body:
+              anchor = '\tif (which > PRIO_USER || which < PRIO_PROCESS)\r\n\t\treturn -EINVAL;\r\n'
+          if anchor not in new_body:
+              print('MISS: EINVAL 检查锚点未找到'); sys.exit(1)
+
+          entry = anchor + (
+              "\t/* SUSFS_ENTRY_HOOK_DONE: 入口级 PRIO_USER 过滤（对齐 KPM 的钩子层级） */\n"
+              "\tif (which == PRIO_USER && who) {\n"
+              "\t\tkuid_t hid_uid = make_kuid(cred->user_ns, who);\n"
+              "\t\tif (uid_valid(hid_uid) && !uid_eq(hid_uid, cred->uid) &&\n"
+              "\t\t    cred->uid.val >= 10000 &&\n"
+              "\t\t    susfs_hide_uid_filtered_ext(hid_uid.val))\n"
+              "\t\t\treturn -ESRCH;\n"
+              "\t}\n")
+          new_body = new_body.replace(anchor, entry, 1)
+          s = s[:a] + new_body + s[b:]
+          open(P, 'w', encoding='utf-8').write(s)
+          print('  入口级过滤已插入（SUSFS_ENTRY_HOOK_DONE）')
+          PYEOF
+          echo '--- 校验 ---'
+          grep -n 'SUSFS_ENTRY_HOOK_DONE\|ENTRY_MODE' kernel/sys.c | head -6 || true
 
       - name: 隐藏 kallsyms 里的 ksu/kernelsu/susfs 符号名（仅 app 域）
         if: inputs.susfs_enable && inputs.ksym_filter == 'on'
