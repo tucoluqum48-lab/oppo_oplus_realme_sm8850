@@ -683,7 +683,7 @@ jobs:
           import re, os
 
           SITES = {
-              'kernel/sys.c': [('getpriority', 'return -ESRCH;'), ('setpriority', 'goto out_unlock;')],
+              'kernel/sys.c': [('getpriority', 'goto out_unlock;'), ('setpriority', 'goto out_unlock;')],
               'block/ioprio.c': [('ioprio_get', 'break;'), ('ioprio_set', 'break;')],
           }
 
@@ -752,8 +752,8 @@ jobs:
           import re, os
 
           SITES = {
-              'kernel/sys.c':   [('getpriority', 'return -ESRCH;', '{ retval = 20; break; }'),
-                                 ('setpriority', 'goto out_unlock;', '{ error = 0; break; }')],
+              'kernel/sys.c':   [('getpriority', 'goto out_unlock;', '{ retval = 20; goto out_unlock; }'),
+                                 ('setpriority', 'goto out_unlock;', '{ error = 0; goto out_unlock; }')],
               'block/ioprio.c': [('ioprio_get',   'break;',           '{ ret = 0; break; }'),
                                  ('ioprio_set',   'break;',           '{ ret = 0; break; }')],
           }
@@ -794,13 +794,20 @@ jobs:
                           return m.group(0)
                       return "%sif (%s)\n%s%s   /* SPOOF:%s */" % (
                           m.group('i1'), m.group('cond'), m.group('i2'), new, f)
-                  new_body, n = rx.subn(repl, body)
-                  if n:
+                  cnt = [0]
+                  def repl_count(m, new=new_stmt, f=fname):
+                      r = repl(m, new, f)
+                      if r != m.group(0):
+                          cnt[0] += 1
+                      return r
+                  new_body = rx.sub(repl_count, body)
+                  if cnt[0]:
                       out = out[:a] + new_body + out[b:]
-                      total += n
-                      print('  spoof %s (%d 处)' % (fname, n))
+                      total += cnt[0]
+                      print('  spoof %s (%d 处)' % (fname, cnt[0]))
                   else:
-                      print('  %s: 未找到可替换语句（可能已被站点选择器注释）' % fname)
+                      print('  %s: 未找到可替换语句' % fname)
+
               open(path, 'w', encoding='utf-8').write(out)
           print('hide_mode=spoof 完成（替换 %d 处）' % total)
           PYEOF
