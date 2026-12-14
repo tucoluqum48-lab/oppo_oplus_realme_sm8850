@@ -255,3 +255,80 @@ cctv18/susfs4oki : oki-android16-6.12 分支最后提交 2026-11-17
   上游一有更新，下次构建自动带上，不需要改我们的任何配置
 ```
 
+---
+
+## 九、hid 过滤开关与 KPM 对照（2026-12-14 定稿）
+
+### 工作流当前开关（fastbuild_finasu.yml）
+
+| 输入 | 取值 | 作用 |
+|---|---|---|
+| `prio_sites` | `all` / `getpriority` / `getpriority,setpriority` / `ioprio_get` / `ioprio_set` / `none` | 保留哪些 PRIO_USER 插桩（none = 全部注释，优先级过滤完全交给外部 KPM） |
+| `hide_mode` | `esrch`（默认）/ `spoof` | 命中过滤时：返回 -ESRCH / 伪造正常值（getpriority→20、setpriority→0、ioprio→0） |
+| `isolated_hide` | `true`（默认）/ `false` | 隔离进程段 90000-99999 是否一律隐藏（ISOLATED_HIDE_ON 宏） |
+| `ksym_filter` | `on`（默认）/ `off` | /proc/kallsyms 里 ksu/kernelsu/susfs 符号名过滤（仅 app 域） |
+
+已撤掉的实验开关：`entry_hook`（入口级过滤）、`isolated_spoof`（隔离段返回 20）、`prio_hooks`（旧的全开/全关）。
+
+### 两套可用配置
+
+```
+A. 内核自己过滤（之前稳定）：
+     prio_sites = getpriority
+     hide_mode  = spoof
+     isolated_hide = true
+     ksym_filter = on
+   → 春秋：Fgetpriority 不出现、root 不出现；仅剩「隐藏应用列表生效」（HMA 包隐藏的固有代价）
+
+B. 交给 UidHide.kpm 过滤：
+     prio_sites = none          （四处插桩全注释，内核不参与优先级过滤）
+     ksym_filter = on           （与 getpriority 无关，可留）
+     hide_mode / isolated_hide 随意（没有钩子时无意义）
+   → KPM 挂上后由它返回 -ESRCH；实测这样"全绿"
+```
+
+### KPM（UidHide.kpm v0.17.0）技术要点
+
+```
+· ELF REL 的 KPM 模块（author AiLi，源文件 uidfilter.c），由 ksud/KernelPatch 加载
+· 候选符号（按顺序 kallsyms_lookup_name 取第一个存在的）：
+    __do_sys_getpriority / __arm64_sys_getpriority / __se_sys_getpriority / sys_getpriority
+  本内核上只有 __arm64_sys_getpriority 存在 → 钩的就是 syscall 包装入口
+· 行为：which == PRIO_USER(2) && who >= 10000 && current_uid != who && who 在 hide-list
+        → 返回 -3（ESRCH）并跳过原函数
+· 没有 spoof 模式（"spoofed=" 只是状态计数输出）
+· 不碰 setpriority / ioprio_get / ioprio_set / 隔离段
+· 控制接口：kpatch kpm ctl0 UidHide "clear" / "add <uid>" / list
+```
+
+### 脚本对 KPM 的下发（v12 + 95 补丁）
+
+```
+99-uidhide.sh（开机一次）：
+  · 读 HMA config.json → 包名 → uid（UIDNORM：uid>=100000 取 %100000）
+  · 写内核节点：puid <uid...>（只写 puid，不写 papp）
+  · 若 kpatch kpm list 有 UidHide：clear + 逐个 add
+95-uid-refresh.sh（常驻，每 60 秒）：
+  · stat packages.list / HMA config.json 的 mtime，变化 → 重算 md5 → 重推
+  · 重推时同样同时下发内核节点与 UidHide.kpm（v12 后补）
+  · HMA 名单为空 → 内核 puid clear + KPM clear
+```
+
+### 为什么曾经"清空脚本仍报 Fgetpriority"
+
+```
+· papp（包名列表）被内核 susfs_spuid_appstr 线程周期解析回填位图 →
+  只清 puid 不够，必须不下发 papp（v12 已移除）
+· 后来确认：让名单 uid 返回 ESRCH 会让春秋报 Fgetpriority（与 KPM 的差异未解）
+  → 我们改用 spoof（返回 20）绕过该检测
+```
+
+### 已知未解之谜
+
+```
+· 同样返回 -ESRCH 的 UidHide.kpm 能让春秋全绿，我们内核的（体内/入口级）插桩却报 Fgetpriority
+  · 已排除：名单内容（两边 25 个 uid 完全一致）、返回值、隔离段、kallsyms 过滤、调用者条件
+  · 试过入口级（entry_hook）、隔离段 spoof（isolated_spoof）均未解决
+  → 暂时搁置：改用 spoof 方案（A 配置）或直接交给 KPM（B 配置）
+```
+
