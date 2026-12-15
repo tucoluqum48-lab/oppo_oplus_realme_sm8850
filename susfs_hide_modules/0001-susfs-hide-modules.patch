@@ -1124,7 +1124,37 @@ diff --git a/fs/susfs.c b/fs/susfs.c
 +#define SUSFS_LOGI_RL(fmt, ...)
 +#define SUSFS_LOGE_RL(fmt, ...)
  #endif
-@@ -803,6 +735,28 @@
+@@ -2185,6 +2185,29 @@
+ 		SUSFS_LOGE("failed to create the thread susfs_priority_app_strings\n");
+ 	}
+ }
+ 
++/* 内核态入口：供 /proc/oplus_mem_zone 下发包名时使用（等价于 supercall 版本的 setter）
++ * 只更新包名缓冲并触发重新解析，位图构建与 uid 解析完全复用上游实现。 */
++int susfs_kernel_set_priority_apps(const char *apps)
++{
++	char *dup, *old;
++
++	if (!apps)
++		return -EINVAL;
++
++	dup = kstrdup(apps, GFP_KERNEL);
++	if (!dup)
++		return -ENOMEM;
++
++	mutex_lock(&susfs_mutex_lock_priority_uid_filter);
++	old = susfs_priority_app_strings;
++	susfs_priority_app_strings = dup;
++	mutex_unlock(&susfs_mutex_lock_priority_uid_filter);
++	kvfree(old);
++
++	susfs_parse_priority_app_strings();
++	return 0;
++}
++
+ /*
+  * Lockless lookup for the getpriority/setpriority syscall path.
+@@ -803,6 +758,28 @@
  		SUSFS_LOGE("failed to create the thread susfs_sus_path_app_strings\n");
  	}
  }
@@ -1153,7 +1183,7 @@ diff --git a/fs/susfs.c b/fs/susfs.c
 +
  /*
   * Lockless lookup for the sus_path hiding path.
-@@ -2193,4 +2125,8 @@
+@@ -2193,4 +2148,8 @@
  	uid_t app_id = uid % 100000;
  
 +	/* 隔离进程：90000~99999 不属于任何 app，一律隐藏（与原 hide_modules 行为一致） */
@@ -1162,7 +1192,7 @@ diff --git a/fs/susfs.c b/fs/susfs.c
 +
  	if (app_id < SUSFS_UID_FILTER_MIN_UID ||
  		app_id > SUSFS_UID_FILTER_MAX_UID)
-@@ -2140,6 +2072,12 @@
+@@ -2140,6 +2095,12 @@
  	ret = susfs_parse_priority_app_names(app_strings, new_bitmap->bits, true);
  	if (ret)
  		goto out_restore_creds;
@@ -1175,7 +1205,7 @@ diff --git a/fs/susfs.c b/fs/susfs.c
 +
  	/*
  	 * The old bitmap is zeroed and the newly resolved uids are mapped into
-@@ -364,8 +296,17 @@
+@@ -364,8 +319,17 @@
  __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode)
  {
  	uid_t uid = current_uid().val % 100000;
