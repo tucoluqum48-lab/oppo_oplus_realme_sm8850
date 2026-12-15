@@ -407,3 +407,49 @@ entry_hook（入口级过滤） / isolated_spoof（隔离段返回 20） / debug
 工作流当前只保留：prio_sites / hide_mode / isolated_hide / ksym_filter（+ 原有输入）
 ```
 
+### 追加实验：运行时 kretprobe（#107）
+
+```
+做法：prio_sites=none（源码插桩全注释）+ kprobe_filter=on
+      → fs/oplus_mem_zone.c 里 register_kretprobe(&sf_gp_krp) 钩 __arm64_sys_getpriority
+         entry_handler 读入参（regs->regs[0] 指向用户 pt_regs，取 which/who），
+         命中则 handler 里 regs->regs[0] = -ESRCH
+      isolated_hide=false / ksym_filter=on / KPM 未加载
+
+验证：dmesg "susfs: kretprobe getpriority installed"；探针 10433/10387 → 3（过滤生效）
+
+结果：春秋 仍然报 Fgetpriority
+→ 运行时钩子方式也没过（不是"源码 vs 运行时"的形式差别）
+→ 推测与开销有关：kretprobe 每次调用两次陷阱（进入+返回），
+   春秋 单次扫描 17 万次 getpriority → 可统计出明显变慢；
+   KPM 的 hook_wrap 是 inline patch（跳转），开销最小 → 不报
+→ ftrace 方案不可用：CONFIG_FUNCTION_TRACER 未开；FinaSU 的 syscall 表钩子
+  在 hook_backend=inline 构建里也没编入
+
+已回退：kprobe_filter 开关与 kretprobe 步骤已从工作流删除（提交 f0f1248a）
+```
+
+### 检测原理（来自春秋 4.6.6 的详情页）
+
+```
+两个隔离服务进程：
+  :fgp_probe         FgpPriorityProbeService（Messenger，回传 5 个状态码 + 3 个字符串）
+  :fgetpriority_probe FgetpriorityProbeService（裸 Binder onTransact，传 Parcel）
+跨进程调用 fgetpriority 获取调度优先级（nice 值）与进程组状态，
+识别异常进程调度或调试器/注入器导致的优先级偏移。
+春秋 自己给的解决办法：更换为 HMA UID Fake
+→ isolated_hide=true 会打断这两个隔离探针（它们跑在 90000-99999 的隔离 uid 上）
+```
+
+### 尚未验证的最后一条线索
+
+```
+hma-uidfake 是 inline hook find_user() → 返回 NULL
+→ getpriority / setpriority / ioprio_get / ioprio_set 四处**全部** ESRCH（口径一致）
+而我们所有实验都只让 getpriority 一个接口返回 ESRCH
+   （setpriority 仍原生 EPERM、ioprio_get 仍返回真实值）
+→ 未测过的组合：prio_sites=all + hide_mode=esrch + isolated_hide=false
+   （四个接口口径一致、不碰隔离段）
+→ 用户选择不再继续，未验证
+```
+
