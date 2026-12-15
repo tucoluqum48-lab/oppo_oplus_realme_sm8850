@@ -21,6 +21,11 @@ on:
         required: true
         type: string
         default: 'esrch'
+      debug_stats:
+        description: '临时诊断：在节点输出里加 gpstats 计数（total/user/who0/eval/nonapp/hit）：on / off'
+        required: true
+        type: string
+        default: 'off'
       prio_sites:
         description: '保留哪些 PRIO_USER 插桩：all / getpriority / getpriority,setpriority / ioprio_get / ioprio_set / none'
         required: true
@@ -818,6 +823,143 @@ jobs:
           PYEOF
           echo '--- 校验 ---'
           grep -n 'SPOOF:' kernel/sys.c block/ioprio.c | head -8 || true
+
+      - name: 调试计数器 gpstats（debug_stats=on）
+        if: inputs.susfs_enable && inputs.debug_stats == 'on'
+        run: |
+          set -e
+          cd kernel_workspace/common
+          python3 - <<'PYEOF'
+          import re, os, sys
+
+          # ---------- ① fs/oplus_mem_zone.c: 计数器 + 辅助函数 + 节点输出 ----------
+          p = 'fs/oplus_mem_zone.c'
+          s = open(p, encoding='utf-8', errors='ignore').read()
+
+          if 'SUSFS_DBG_GP' not in s:
+              s += r'''
+
+          /* ===== SUSFS_DBG_GP: 临时诊断计数器（debug_stats=on 时编入） ===== */
+          atomic64_t susfs_dbg_gp_total = ATOMIC64_INIT(0);
+          atomic64_t susfs_dbg_gp_user = ATOMIC64_INIT(0);
+          atomic64_t susfs_dbg_gp_eval = ATOMIC64_INIT(0);
+          atomic64_t susfs_dbg_gp_nonapp = ATOMIC64_INIT(0);
+          atomic64_t susfs_dbg_gp_hit = ATOMIC64_INIT(0);
+          atomic64_t susfs_dbg_gp_self = ATOMIC64_INIT(0);
+          atomic64_t susfs_dbg_gp_who0 = ATOMIC64_INIT(0);
+
+          void susfs_dbg_gp_call(int which, int who)
+          {
+          	atomic64_inc(&susfs_dbg_gp_total);
+          	if (which == 2) {
+          		atomic64_inc(&susfs_dbg_gp_user);
+          		if (!who)
+          			atomic64_inc(&susfs_dbg_gp_who0);
+          	}
+          }
+
+          bool susfs_dbg_filtered(u32 uid, u32 caller)
+          {
+          	bool hit;
+
+          	if (caller < 10000) {
+          		atomic64_inc(&susfs_dbg_gp_nonapp);
+          		return false;
+          	}
+          	atomic64_inc(&susfs_dbg_gp_eval);
+          	hit = susfs_hide_uid_filtered_ext(uid);
+          	if (hit)
+          		atomic64_inc(&susfs_dbg_gp_hit);
+          	return hit;
+          }
+          '''
+              print('  oplus_mem_zone.c: 计数器与辅助函数已追加')
+
+          # 节点输出：在 skipped 行后加 gpstats
+
+          # 节点输出：在 skipped 的 seq_printf 语句之后插入 gpstats（用正则匹配语句结尾）
+          if 'gpstats:' not in s:
+              m = re.search(r'seq_printf\(m,\s*"skipped:[^;]*;\n', s, re.S)
+              if m:
+                  ins = m.end()
+                  add = ('\tseq_printf(m, "gpstats: total=%lld user=%lld who0=%lld eval=%lld nonapp=%lld hit=%lld\\n",\n'
+                         '\t\t   atomic64_read(&susfs_dbg_gp_total),\n'
+                         '\t\t   atomic64_read(&susfs_dbg_gp_user),\n'
+                         '\t\t   atomic64_read(&susfs_dbg_gp_who0),\n'
+                         '\t\t   atomic64_read(&susfs_dbg_gp_eval),\n'
+                         '\t\t   atomic64_read(&susfs_dbg_gp_nonapp),\n'
+                         '\t\t   atomic64_read(&susfs_dbg_gp_hit));\n')
+                  s = s[:ins] + add + s[ins:]
+                  print('  节点输出: gpstats 行已加入')
+              else:
+                  print('  MISS: 未找到 skipped 的 seq_printf')
+          else:
+              print('  节点输出已有 gpstats，跳过')
+
+          open(p, 'w', encoding='utf-8').write(s)
+
+          # ---------- ② kernel/sys.c: 调用点埋点 ----------
+          p2 = 'kernel/sys.c'
+          t = open(p2, encoding='utf-8', errors='ignore').read()
+
+          def func_span(src, fname):
+              m = re.search(r'SYSCALL_DEFINE[0-9]+\(\s*' + re.escape(fname) + r'\b', src)
+              if not m:
+                  return None
+              i = src.index('{', m.end())
+              depth, j = 0, i
+              while j < len(src):
+                  if src[j] == '{':
+                      depth += 1
+                  elif src[j] == '}':
+                      depth -= 1
+                      if depth == 0:
+                          return (i, j)
+                  j += 1
+              return None
+
+          span = func_span(t, 'getpriority')
+          if not span:
+              print('  MISS: getpriority 函数体'); sys.exit(1)
+          a, b = span
+          body = t[a:b]
+
+          if 'susfs_dbg_gp_call' not in body:
+              # 在 EINVAL 检查之后插入埋点
+              anchor2 = '\tif (which > PRIO_USER || which < PRIO_PROCESS)\n\t\treturn -EINVAL;\n'
+              if anchor2 not in body:
+                  anchor2 = '\tif (which > PRIO_USER || which < PRIO_PROCESS)\r\n\t\treturn -EINVAL;\r\n'
+              if anchor2 not in body:
+                  print('  MISS: EINVAL 锚点'); sys.exit(1)
+              body = body.replace(anchor2, anchor2 +
+                  '\t{ extern void susfs_dbg_gp_call(int, int); susfs_dbg_gp_call(which, who); }\n', 1)
+
+              # 把过滤调用替换成带计数的包装
+              old = 'if (cred->uid.val >= 10000 && susfs_hide_uid_filtered_ext(uid.val))'
+              new = 'if (susfs_dbg_filtered(uid.val, cred->uid.val))'
+              if old in body:
+                  body = body.replace(old, new, 1)
+                  # 声明包装
+                  body = body.replace('\tif (which > PRIO_USER || which < PRIO_PROCESS)\n\t\treturn -EINVAL;\n',
+                                      '\tif (which > PRIO_USER || which < PRIO_PROCESS)\n\t\treturn -EINVAL;\n',
+                                      1)
+              else:
+                  print('  WARN: 未找到过滤条件（可能被 spoof/selector 改过）')
+              # 在函数体开头加 extern 声明（放 if 块里即可，已用 extern 局部声明）
+              t = t[:a] + body + t[b:]
+              if 'extern bool susfs_dbg_filtered' not in t:
+                  t = t.replace('extern bool susfs_hide_uid_filtered_ext(u32 uid);',
+                                'extern bool susfs_hide_uid_filtered_ext(u32 uid);\n'
+                                'extern bool susfs_dbg_filtered(u32 uid, u32 caller);', 1)
+              print('  sys.c: 埋点完成（已补 extern 声明）')
+          else:
+              print('  sys.c: 已有埋点，跳过')
+
+          open(p2, 'w', encoding='utf-8').write(t)
+          PYEOF
+          echo '--- 校验 ---'
+          grep -n 'susfs_dbg' kernel/sys.c | head -5 || true
+          grep -n 'gpstats' fs/oplus_mem_zone.c | head -3 || true
 
       - name: 隐藏 kallsyms 里的 ksu/kernelsu/susfs 符号名（仅 app 域）
         if: inputs.susfs_enable && inputs.ksym_filter == 'on'
