@@ -12,7 +12,7 @@ new file mode 100644
 index 000000000..0000000
 --- /dev/null
 +++ b/fs/oplus_mem_zone.c
-@@ -0,0 +1,968 @@
+@@ -0,0 +1,953 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * oplus_mem_zone.c - 按名字把指定内核模块从 /proc/modules 与 /proc/kallsyms 里抹掉
@@ -80,7 +80,6 @@ index 000000000..0000000
 +/* 上游 SUSFS 2.4.0 提供的内核态入口（由本补丁在 fs/susfs.c 中补充实现） */
 +extern int susfs_kernel_set_priority_apps(const char *apps);
 +extern int susfs_kernel_set_sus_path_apps(const char *apps);
-+extern int susfs_kernel_set_priority_uids(const char *uids);
 +
 +static const char *const susfs_hidden_modules[] = {
 +	"none.invalid",
@@ -231,7 +230,7 @@ index 000000000..0000000
 +
 +/*
 + * 两个控制节点都要处理：
-+ *   /proc/oplus_mem_zone      —— 模块名单 + puid 过滤（伪装成厂商节点名）
++ *   /proc/oplus_mem_zone      —— 模块名单（伪装成厂商节点名）
 + *   /proc/susfs_hide_mounts   —— 挂载前缀（管理器要这个名字才认能力，
 + *                                所以只能用它，靠 STRICT 位对非 root 抹掉存在性）
 + */
@@ -775,7 +774,7 @@ index 000000000..0000000
 +bool susfs_proc_name_hidden(const char *name, unsigned int len)
 +{
 +	/* 两个控制节点都要对非 root 隐藏：
-+	 *   oplus_mem_zone     —— 模块名单 + puid（伪装成厂商节点名）
++	 *   oplus_mem_zone     —— 模块名单（伪装成厂商节点名）
 +	 *   susfs_hide_mounts  —— 挂载前缀（管理器要真名才认能力，只能靠这里抹掉） */
 +	static const char *const ctl_names[] = {
 +		"susfs_hide_modules",	/* 模块名隐藏（主节点，管理器认这个名字） */
@@ -840,7 +839,7 @@ index 000000000..0000000
 +static ssize_t susfs_hide_write_locked(struct file *file, const char __user *ubuf,
 +				       size_t count, loff_t *ppos)
 +{
-+	/* 1024 够放 ~160 个 uid（puid 命令一次性下发整份名单） */
++	/* 1024 够放包名列表 */
 +	char cmd[1024], *op, *arg;
 +	int ret;
 +
@@ -897,20 +896,6 @@ index 000000000..0000000
 +			ret = susfs_kernel_set_priority_apps(arg);
 +		else
 +			ret = susfs_kernel_set_sus_path_apps(arg);
-+		return ret ? ret : count;
-+	}
-+	if (!strcmp(op, "puid")) {
-+		/* 直接按 uid 填位图：不依赖 packages.list 解析，保底路径 */
-+		char *q = arg;
-+
-+		if (!q)
-+			return -EINVAL;
-+		while (*q) {
-+			if (*q == ' ')
-+				*q = ',';
-+			q++;
-+		}
-+		ret = susfs_kernel_set_priority_uids(arg);
 +		return ret ? ret : count;
 +	}
 +
@@ -1139,82 +1124,7 @@ diff --git a/fs/susfs.c b/fs/susfs.c
 +#define SUSFS_LOGI_RL(fmt, ...)
 +#define SUSFS_LOGE_RL(fmt, ...)
  #endif
-@@ -2185,6 +2185,74 @@
- 		SUSFS_LOGE("failed to create the thread susfs_priority_app_strings\n");
- 	}
- }
- 
-+/* 内核态入口：供 /proc/oplus_mem_zone 下发包名时使用（等价于 supercall 版本的 setter）
-+ * 只更新包名缓冲并触发重新解析，位图构建与 uid 解析完全复用上游实现。 */
-+int susfs_kernel_set_priority_apps(const char *apps)
-+{
-+	char *dup, *old;
-+
-+	if (!apps)
-+		return -EINVAL;
-+
-+	dup = kstrdup(apps, GFP_KERNEL);
-+	if (!dup)
-+		return -ENOMEM;
-+
-+	mutex_lock(&susfs_mutex_lock_priority_uid_filter);
-+	old = susfs_priority_app_strings;
-+	susfs_priority_app_strings = dup;
-+	mutex_unlock(&susfs_mutex_lock_priority_uid_filter);
-+	kvfree(old);
-+
-+	susfs_parse_priority_app_strings();
-+	return 0;
-+}
-+
-+/* 内核态入口：直接按 uid 列表构建位图，不经过包名解析（puid 保底路径） */
-+int susfs_kernel_set_priority_uids(const char *uids)
-+{
-+	struct susfs_priority_uid_filter_bitmap *new_bitmap, *old_bitmap = NULL;
-+	char *buf, *token, *saveptr, *end;
-+	unsigned int uid;
-+
-+	if (!uids)
-+		return -EINVAL;
-+
-+	buf = kstrdup(uids, GFP_KERNEL);
-+	if (!buf)
-+		return -ENOMEM;
-+
-+	new_bitmap = kzalloc(sizeof(*new_bitmap), GFP_KERNEL);
-+	if (!new_bitmap) {
-+		kfree(buf);
-+		return -ENOMEM;
-+	}
-+
-+	saveptr = buf;
-+	while ((token = strsep(&saveptr, ", ")) != NULL) {
-+		token = strim(token);
-+		if (!*token)
-+			continue;
-+		uid = (unsigned int)simple_strtoul(token, &end, 10);
-+		if (*end)
-+			continue;
-+		if (uid < SUSFS_UID_FILTER_MIN_UID || uid > SUSFS_UID_FILTER_MAX_UID)
-+			continue;
-+		set_bit(uid - SUSFS_UID_FILTER_MIN_UID, new_bitmap->bits);
-+	}
-+	kfree(buf);
-+
-+	mutex_lock(&susfs_mutex_lock_priority_uid_filter);
-+	old_bitmap = rcu_dereference_protected(priority_uid_filter_bitmap,
-+			lockdep_is_held(&susfs_mutex_lock_priority_uid_filter));
-+	rcu_assign_pointer(priority_uid_filter_bitmap, new_bitmap);
-+	mutex_unlock(&susfs_mutex_lock_priority_uid_filter);
-+	synchronize_rcu();
-+	if (old_bitmap)
-+		kfree_rcu(old_bitmap, rcu);
-+	return 0;
-+}
-+
- /*
-  * Lockless lookup for the getpriority/setpriority syscall path.
-@@ -803,6 +803,28 @@
+@@ -803,6 +735,28 @@
  		SUSFS_LOGE("failed to create the thread susfs_sus_path_app_strings\n");
  	}
  }
@@ -1243,7 +1153,7 @@ diff --git a/fs/susfs.c b/fs/susfs.c
 +
  /*
   * Lockless lookup for the sus_path hiding path.
-@@ -2193,4 +2193,8 @@
+@@ -2193,4 +2125,8 @@
  	uid_t app_id = uid % 100000;
  
 +	/* 隔离进程：90000~99999 不属于任何 app，一律隐藏（与原 hide_modules 行为一致） */
@@ -1252,12 +1162,12 @@ diff --git a/fs/susfs.c b/fs/susfs.c
 +
  	if (app_id < SUSFS_UID_FILTER_MIN_UID ||
  		app_id > SUSFS_UID_FILTER_MAX_UID)
-@@ -2140,6 +2140,12 @@
+@@ -2140,6 +2072,12 @@
  	ret = susfs_parse_priority_app_names(app_strings, new_bitmap->bits, true);
  	if (ret)
  		goto out_restore_creds;
  
-+	/* 一个 uid 都没解析出来时不发布，避免用空位图覆盖 puid 已填好的过滤 */
++	/* 一个 uid 都没解析出来时不发布，避免用空位图覆盖已有过滤 */
 +	if (bitmap_empty(new_bitmap->bits, SUSFS_UID_FILTER_UID_NUM)) {
 +		SUSFS_LOGE("no uid resolved, keep the existing bitmap\n");
 +		goto out_restore_creds;
@@ -1265,7 +1175,7 @@ diff --git a/fs/susfs.c b/fs/susfs.c
 +
  	/*
  	 * The old bitmap is zeroed and the newly resolved uids are mapped into
-@@ -364,8 +364,17 @@
+@@ -364,8 +296,17 @@
  __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode)
  {
  	uid_t uid = current_uid().val % 100000;
