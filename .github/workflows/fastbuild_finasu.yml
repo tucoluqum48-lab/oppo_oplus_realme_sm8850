@@ -600,7 +600,7 @@ jobs:
           echo "=== 校验落地 ==="
           ls -l fs/oplus_mem_zone.c include/linux/oplus_mem_zone.h
           grep -c 'oplus_mem_zone' fs/Makefile
-          grep -c 'susfs_kernel_set_priority_apps' fs/susfs.c
+          grep -c 'susfs_hide_show' fs/oplus_mem_zone.c
           echo "hide_modules 应用完成"
 
       - name: 扩大 uid 过滤范围（多用户归一 + 隔离进程隐藏开关）
