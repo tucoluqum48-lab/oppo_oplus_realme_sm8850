@@ -873,6 +873,13 @@ jobs:
           	return hit;
           }
           '''
+              # 前向声明（计数器定义在文件末尾，show 在前面）
+              decl = ('\nextern atomic64_t susfs_dbg_gp_total, susfs_dbg_gp_user, susfs_dbg_gp_who0,\n'
+                      '                    susfs_dbg_gp_eval, susfs_dbg_gp_nonapp, susfs_dbg_gp_hit;\n')
+              anchor_show = 'static int susfs_hide_show(struct seq_file *m, void *v)'
+              if anchor_show in s and 'extern atomic64_t susfs_dbg_gp_total' not in s:
+                  s = s.replace(anchor_show, decl + anchor_show, 1)
+                  print('  已加前向声明')
               print('  oplus_mem_zone.c: 计数器与辅助函数已追加')
 
           # 节点输出：在 skipped 行后加 gpstats
