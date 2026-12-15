@@ -465,3 +465,48 @@ entry_hook（入口级过滤） / isolated_spoof（隔离段返回 20） / debug
 → 用户选择不再继续
 ```
 
+---
+
+## 十一、FinaSU v2.0.5 跟版记录（2026-12-15）
+
+### 上游 v2.0.5
+
+```
+tag v2.0.5 → e8e7fd49（= dev 头），发布 2026-12-15 13:40，版本号 33430
+变动：
+  Manager：默认皮肤改为 Material（COUI 仍可在 设置→外观 选用）
+  ksud：软重启时把 crashrecovery.rescue_boot_count 清零
+  Driver：无内核改动，uapi 仍 7
+APK：FinaSU_v2.0.5_33430-release.apk（30,907,505 B）
+```
+
+### 跟版步骤（与 v2.0.4 相同，但基线不同）
+
+```
+1. 重放：服务器端 workflow（BakaSU/replay-finasure.yml）
+   —— 基线要用 v204-brand（包含 99 v12 / 95 KPM 下发等最新改动），
+      不要用旧的 v203-brand（否则 95 补的 KPM 下发段会丢）
+   git diff --binary b6e1ce74 v204-brand > ours.patch
+   应用到 v2.0.5 tag → v205-brand
+   版本 sed：33428→33430、v2.0.4→v2.0.5
+2. 顺带修：v204-brand 里 99 还带"无效的 papp clear" → 换成最终版（4,832 B）
+3. manager 工作流 ksud 源：FinaSU_v2.0.5_33430-release.apk
+   （注意 URL 的 tag 也要改；本次只换了文件名，靠 latest 回退才拿到对的包，
+    事后已修正为 .../download/v2.0.5/... 并同步步骤名）
+4. 构建管理器（BakaSU #57）→ 产物 DeepseekSU_v2.0.5_33430-release.apk
+5. 校验：
+   libksud.so 8,098,992 B（v2.0.4 是 8,098,768）
+   KPM 资产 30 / 品牌 DeepseekSU 439 / FinaSU 0 / dex 含「KPM 模块管理」
+   kpmscripts 99（4,832 B）+ 95（5,314 B）均带 UIDNORM、kpm ctl0、无 papp clear
+6. 推送到 /sdcard/Download/DSHA/，覆盖安装
+```
+
+### 设备终态（核对）
+
+```
+管理器  v2.0.5 (33430)           ksud 2.0.5 (uapi: 7)
+内核    v2.0.5-e8e7fd49 (33430)  ← 已对齐
+KPM     UidHide 已加载（25 个 uid）
+脚本    设备 99=4,832 / 95=5,314，与 APK 内置一致
+```
+
