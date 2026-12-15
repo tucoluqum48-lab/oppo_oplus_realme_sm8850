@@ -332,3 +332,78 @@ B. 交给 UidHide.kpm 过滤：
   → 暂时搁置：改用 spoof 方案（A 配置）或直接交给 KPM（B 配置）
 ```
 
+---
+
+## 十、Fgetpriority 排查实验记录（2026-12-15，定稿）
+
+### 工具
+
+```
+· gpstats 调试计数器（debug_stats 开关，已从工作流移除）
+  /proc/oplus_mem_zone 读输出多一行：
+  gpstats: total=… user=… who0=… eval=… nonapp=… hit=…
+· /data/local/tmp/gptime：无 libc 静态 aarch64 微基准
+  （nostdlib + 裸 syscall clock_gettime(113)/getpriority(141)）
+```
+
+### 观测数据（#105 内核，prio_sites=getpriority + hide_mode=esrch + isolated_hide=false）
+
+```
+两次春秋 + 一次鸭子（共约 3 遍扫描）：
+  total=196060 user=171949 who0=4 eval=171899 nonapp=0 hit=437
+
+解释：
+  · 春秋单遍 ≈ 81,000 次 PRIO_USER 查询 ≈ 10000 uid × 8 遍（比早期 FPROBE 的 2 遍/次 高 4 倍）
+  · 鸭子一遍 ≈ 10,000 次（它自述 10000/10000）
+  · hit=437 ≈ 25 个名单 uid × 8 遍 × 2 + 鸭子的 25 → 吻合
+  · nonapp=0 → 全部来自 app 域（≥10000）
+  · user-eval=50 → 自身 uid 的查询（绕过钩子）
+```
+
+### 关键实验：名单只放"无进程"的 uid
+
+```
+做法：把 25 个名单 uid 里"当前有进程在跑"的（10433/10387）剔除 → 只下发 23 个无进程 uid
+结果：返回值与原生完全一致（无进程 uid 原生也返回 ESRCH）→ 春秋 仍然报 Fgetpriority
+      gpstats 增量 hit 437→631（+190 ≈ 23×8）
+→ 结论：触发点不是"返回值被改得不一样"
+```
+
+### 时序测量（自写微基准，su 10153）
+
+```
+有进程 uid（完整遍历）        : 267~291 微秒
+无进程 uid 命中过滤（ESRCH）  : 239~400 ns
+无进程 uid 原生 ESRCH         : 276~422 ns
+→ 差距在噪声内，测不出
+```
+
+### 其它表面检查（app 视角 uid 10432）
+
+```
+/proc/kallsyms   : 0 条 susfs/ksu（被 ksym 过滤挡掉）；root 侧 119 条 ksu + 1 条 susfs
+/proc 顶层        : 无 susfs/ksu/fget/oplus_mem_zone 条目
+/proc/modules    : 无 susfs/ksu/qpace 相关
+/sys/module      : 无 fget
+搜 kallsyms "fget" → 无任何符号
+→ 没有"别处存在的 Fgetpriority"被扫到
+```
+
+### 结论（定稿）
+
+```
+· 插桩存在（哪怕返回值与原生相同）→ 春秋 报 Fgetpriority
+· 四处插桩全注释（prio_sites=none）→ 不报；此时 KPM（UidHide.kpm）过滤 → 春秋 + Duck 全绿
+· 四处插桩 + spoof（返回 20）→ Fgetpriority 不报，但「隐藏应用列表生效」仍在
+→ 机制未定位（返回值/耗时/符号/节点都排除），实测定稿方案：
+      B：prio_sites=none + ksym_filter=on + UidHide.kpm（全绿，推荐）
+      A：prio_sites=getpriority + hide_mode=spoof + isolated_hide=true + ksym_filter=on（仅剩 隐藏应用列表）
+```
+
+### 已移除的实验开关
+
+```
+entry_hook（入口级过滤） / isolated_spoof（隔离段返回 20） / debug_stats（gpstats 计数）
+工作流当前只保留：prio_sites / hide_mode / isolated_hide / ksym_filter（+ 原有输入）
+```
+
