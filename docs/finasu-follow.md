@@ -441,15 +441,27 @@ entry_hook（入口级过滤） / isolated_spoof（隔离段返回 20） / debug
 → isolated_hide=true 会打断这两个隔离探针（它们跑在 90000-99999 的隔离 uid 上）
 ```
 
-### 尚未验证的最后一条线索
+### 更正：四处全 ESRCH 早已试过（原始状态就是）
 
 ```
-hma-uidfake 是 inline hook find_user() → 返回 NULL
-→ getpriority / setpriority / ioprio_get / ioprio_set 四处**全部** ESRCH（口径一致）
-而我们所有实验都只让 getpriority 一个接口返回 ESRCH
-   （setpriority 仍原生 EPERM、ioprio_get 仍返回真实值）
-→ 未测过的组合：prio_sites=all + hide_mode=esrch + isolated_hide=false
-   （四个接口口径一致、不碰隔离段）
-→ 用户选择不再继续，未验证
+最初（v2.0.2 33418，SUSFS 原样）就是 prio_sites=all + 命中返回 -ESRCH：
+  · 四处插桩全在
+  · 上游脚本下发 puid+papp
+  · 隔离段当时也参与（尚未有 isolated_hide 开关）
+→ 从这个原始状态开始就一直在报 Fgetpriority
+所以"四处口径一致 = 能过"不成立（那正是我们最初的配置）
+```
+
+### 现在剩下的唯一线索：拦截点选在哪
+
+```
+· hma-uidfake：inline hook find_user() → 返回 NULL（四个接口都经 find_user → ESRCH）
+· KPM（UidHide.kpm）：hook __arm64_sys_getpriority 入口（只做 getpriority）
+· 我们试过的：getpriority 函数体内 if / 入口级 / kretprobe —— 都报
+
+→ 可能不是"返回值/接口数/开销"，而是"拦截点不同"
+  （hook find_user 这种底层做法，正好也是 春秋 自己推荐的"解决办法：更换为 HMA UID Fake"）
+→ 未验证的方向：在 find_user（kernel/user.c）处做名单过滤，模拟 hma-uidfake
+→ 用户选择不再继续
 ```
 
