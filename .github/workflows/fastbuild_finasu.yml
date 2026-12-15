@@ -21,11 +21,6 @@ on:
         required: true
         type: string
         default: 'esrch'
-      kprobe_filter:
-        description: '运行时 kretprobe 钩 __arm64_sys_getpriority 做过滤（对齐 KPM）：on / off'
-        required: true
-        type: string
-        default: 'off'
       prio_sites:
         description: '保留哪些 PRIO_USER 插桩：all / getpriority / getpriority,setpriority / ioprio_get / ioprio_set / none'
         required: true
@@ -823,105 +818,6 @@ jobs:
           PYEOF
           echo '--- 校验 ---'
           grep -n 'SPOOF:' kernel/sys.c block/ioprio.c | head -8 || true
-
-      - name: 运行时 kretprobe 钩子（kprobe_filter=on，对齐 KPM 的实现方式）
-        if: inputs.susfs_enable && inputs.kprobe_filter == 'on'
-        run: |
-          set -e
-          cd kernel_workspace/common
-          python3 - <<'PYEOF'
-          import re, os, sys
-
-          p = 'fs/oplus_mem_zone.c'
-          s = open(p, encoding='utf-8', errors='ignore').read()
-
-          if 'sf_gp_krp' in s:
-              print('kretprobe 代码已存在，跳过'); sys.exit(0)
-
-          # ① 头文件
-          if '#include <linux/kprobes.h>' not in s:
-              m = re.search(r'^#include .*$', s, re.M)
-              if m:
-                  s = s[:m.end()] + '\n#include <linux/kprobes.h>' + s[m.end():]
-                  print('  已加 #include <linux/kprobes.h>')
-
-          # ② 前向声明：插在 init 函数签名之前
-          if 'static struct kretprobe sf_gp_krp;' not in s:
-              anchor = 'static int __init oplus_mem_zone_init(void)'
-              if anchor not in s:
-                  print('  MISS: init 签名未找到'); sys.exit(1)
-              s = s.replace(anchor, 'static struct kretprobe sf_gp_krp;\n\n' + anchor, 1)
-              print('  已加前向声明')
-
-          # ③ 在 init 函数体开头注册
-          m = re.search(r'static int __init oplus_mem_zone_init\(void\)\s*\n\{\n', s)
-          if not m:
-              print('  MISS: init 函数体未找到'); sys.exit(1)
-          if 'register_kretprobe' not in s:
-              reg = ('\t{\n'
-                     '\t\tint _kp_ret = register_kretprobe(&sf_gp_krp);\n'
-                     '\t\tif (_kp_ret < 0)\n'
-                     '\t\t\tpr_warn("susfs: kretprobe getpriority failed: %d\\n", _kp_ret);\n'
-                     '\t\telse\n'
-                     '\t\t\tpr_info("susfs: kretprobe getpriority installed\\n");\n'
-                     '\t}\n')
-              s = s[:m.end()] + reg + s[m.end():]
-              print('  init: register_kretprobe 已插入')
-
-          # ④ 追加实现（文件末尾）
-          code = r'''
-
-          /* ===== KPROBE_FILTER: 运行时 kretprobe 钩 __arm64_sys_getpriority（对齐 KPM 的 hook_wrap） ===== */
-          struct sf_gp_krp_inst { bool hit; };
-
-          static int sf_gp_krp_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
-          {
-          	struct sf_gp_krp_inst *d = (struct sf_gp_krp_inst *)ri->data;
-          	const struct pt_regs *uregs = (const struct pt_regs *)regs->regs[0];
-          	long which, who;
-
-          	d->hit = false;
-          	if (!uregs)
-          		return 0;
-          	which = (long)uregs->regs[0];
-          	who = (long)uregs->regs[1];
-          	if (which != 2 /* PRIO_USER */ || who == 0)
-          		return 0;
-          	if (current_uid().val < 10000)
-          		return 0;
-          	{
-          		kuid_t hu = make_kuid(current_user_ns(), (uid_t)who);
-          		if (uid_valid(hu) && !uid_eq(hu, current_uid()) &&
-          		    susfs_hide_uid_filtered_ext(hu.val))
-          			d->hit = true;
-          	}
-          	return 0;
-          }
-
-          static int sf_gp_krp_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
-          {
-          	struct sf_gp_krp_inst *d = (struct sf_gp_krp_inst *)ri->data;
-
-          	if (d->hit)
-          		regs->regs[0] = (unsigned long)-ESRCH;
-          	return 0;
-          }
-
-          static struct kretprobe sf_gp_krp = {
-          	.kp.symbol_name = "__arm64_sys_getpriority",
-          	.entry_handler = sf_gp_krp_entry,
-          	.handler = sf_gp_krp_ret,
-          	.data_size = sizeof(struct sf_gp_krp_inst),
-          	.maxactive = 64,
-          };
-          '''
-          s = s + code
-          print('  oplus_mem_zone.c: kretprobe 代码已追加')
-
-          open(p, 'w', encoding='utf-8').write(s)
-          PYEOF
-          echo '--- 校验 ---'
-          grep -n 'sf_gp_krp\|register_kretprobe' fs/oplus_mem_zone.c | head -8 || true
 
       - name: 隐藏 kallsyms 里的 ksu/kernelsu/susfs 符号名（仅 app 域）
         if: inputs.susfs_enable && inputs.ksym_filter == 'on'
