@@ -591,3 +591,47 @@ prio_sites=none（四处注释掉）→ 不报 → 用 UidHide.kpm 过滤 → �
   · 输入项：ksym_filter / hide_mode / prio_sites / finasu_ref / …
 ```
 
+---
+
+## 十三、FinaSU v2.0.6 跟版记录（2026-12-16）
+
+### 上游 v2.0.6
+
+```
+tag v2.0.6 → commit 2021267c6a，版本 33434，发布 2026-12-16 16:23
+  Kernel : Per-app 动态管理器版本覆盖（新 supercall KSU_IOCTL_DYNAMIC_MANAGER_COMPAT，
+           对应 ksud dynamic compat <uid> 与 App Profile 的「版本兼容」）；
+           ksu 系统调用标记与 tracepoint 标志分开
+  Manager: COUI 搜索栏滚动优化 (#119)
+  Driver : 有内核源码改动；uapi 仍 7；内嵌 ksud 2.0.6
+  APK    : FinaSU_v2.0.6_33434-release.apk (31,034,481 B)
+```
+
+### 跟版步骤
+
+```
+1. replay-finasure.yml 改为 v2.0.6：
+     基线 v205-brand，diff e8e7fd49(v2.0.5)..v205-brand → 应用到 v2.0.6 commit → v206-brand
+     sed: 33430→33434, v2.0.5→v2.0.6
+2. 校验 v206-brand：build.gradle 33434/v2.0.6；susfs_prio 资产 2,512 B；
+   KpmRepository 含 susfs_prio（自愈）；99 v15 / 95 v14
+3. build-fina-manager.yml 的 ksud 源改 v2.0.6/33434（URL 的 tag 也要改）
+4. 构建管理器：首次 #59 失败（gradle 找不到 AGP 9.4.1 插件 —— runner 临时解析问题，
+   与 v2.0.5 用的 AGP/wrapper 相同）；重试 #60 success
+5. APK 核对：DeepseekSU_v2.0.6_33434-release.apk，libksud.so 8,161,104 B，
+   susfs_prio 资产 + dex 含 susfs_prio，品牌 DeepseekSU 439
+   → 推到 /sdcard/Download/DSHA/
+6. 内核：finasu_ref=v2.0.6 → #114 success
+     KernelSU version 33434 / v2.0.6-2021267c
+     prio_sites=none（4 处注释，生效 0）、ksym 过滤保留、补丁 37575 B、无 .rej
+     日志里有一次 curl 404（setup.sh 的 head/tag 回退之一）属正常
+```
+
+### 设备终态
+
+```
+管理器 v2.0.6 (33434) / ksud 2.0.6 / 内核 v2.0.6-2021267c (33434)
+prio_sites=none + UidHide.kpm（25 uid）
+susfs_prio 已加入管理器自愈（assets/kpmscripts + BUNDLED_SCRIPTS）
+```
+
