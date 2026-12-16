@@ -510,3 +510,63 @@ KPM     UidHide 已加载（25 个 uid）
 脚本    设备 99=4,832 / 95=5,314，与 APK 内置一致
 ```
 
+---
+
+## 十二、收敛结论：节点自加入口全删 + 只走上游 supercall，仍报 Fgetpriority
+
+### 做了什么（2026-12-16）
+
+```
+· 脚本 v13/v14/v15：
+  · 内核下发改走 supercall CMD_SUSFS_SET_PRIORITY_UID_FILTER(0x60030)，
+    按包名（与 管理器 SUSFS 页 / ksud susfs apply 完全同一条路）
+  · 自写 /data/adb/kpm-tool/susfs_prio（无 libc，裸 reboot syscall：
+    magic1=0xdeadbeef magic2=0xfafafafa cmd=0x60030 ∈ Text<65535>+err）
+  · v14：去掉节点 puid 回退；v15：去掉 sallow 段
+· 内核 hide_modules 补丁（37,575 B）：删掉我们加的节点命令与包装
+  · puid + susfs_kernel_set_priority_uids
+  · papp + susfs_kernel_set_priority_apps
+  · sallow + susfs_kernel_set_sus_path_apps
+  · /proc/oplus_mem_zone 只剩 add/del/clear（模块名隐藏用）
+  · filter 文案改为 supercall 按包名下发
+  · 工作流校验行改为 grep susfs_hide_show
+· 构建 #111：prio_sites=all / hide_mode=esrch / isolated_hide=false /
+  ksym_filter=on / finasu_ref=v2.0.5
+  日志：补丁 37575 B、PRIO_SITES=all（注释 0 处）、生效调用总数 4、ISOLATED_HIDE_ON=0
+```
+
+### 结果
+
+```
+设备：#111 内核 + v15 脚本（supercall 下发，日志 “supercall(按包名) 已下发: 25 包 [ret=0 err=0]”）
+     无 KPM
+扫春秋：⚠ 仍然报 Fgetpriority
+```
+
+### 因此可以排除的变量
+
+| 变量 | 试过 | 结论 |
+|---|---|---|
+| 位图写入路径 | 节点 puid / papp / sallow / supercall 按包名 | 都报 |
+| 隔离段 90000-99999 | isolated_hide=true/false | 都报（与隔离段无关）|
+| 返回值 | esrch / spoof（返回 20）| esrch 报；spoof 不报 Fgetpriority 但剩「隐藏应用列表」|
+| 钩子形态 | 函数体内 if / 入口级 / kretprobe | 都报 |
+| 名单 | 25 个 / 23 个无进程 / 空 | 都报 |
+| kallsyms 过滤、节点、隐藏模块等 | 有/无 | 无影响（#103/#106 全注释也不报）|
+
+### 最终结论（定稿）
+
+```
+只要内核里**存在**那四处 SUSFS 优先级插桩（哪怕是 upstream 原样的调用），
+春秋 4.6.6 就报 Fgetpriority；
+prio_sites=none（四处注释掉）→ 不报 → 用 UidHide.kpm 过滤 → 春秋 + Duck 全绿。
+→ 日常用 B 配置（prio_sites=none + ksym_filter=on + UidHide.kpm）
+```
+
+```
+未解：为何 KPM 的钩子（__arm64_sys_getpriority 入口）能过而我们的各种插桩都不过。
+春秋 详情页的检测方式是两个隔离探针进程（:fgp_probe / :fgetpriority_probe）
+跨进程调 fgetpriority 看 nice 值与进程组状态；它自己给的办法是换 HMA UID Fake
+（inline hook find_user 返回 NULL）—— 这条未测，是唯一剩下的方向。
+```
+
