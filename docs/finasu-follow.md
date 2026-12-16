@@ -570,3 +570,24 @@ prio_sites=none（四处注释掉）→ 不报 → 用 UidHide.kpm 过滤 → �
 （inline hook find_user 返回 NULL）—— 这条未测，是唯一剩下的方向。
 ```
 
+### 补充（同日）：恢复上游原样 —— 去掉 ext 包装与 isolated_hide
+
+```
+确认 LingLuo 的 FinaSU-33426 android14-6.1-157 包（小米14 Pro 全绿）：
+  解包 Image → IKCONFIG 可解 → CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+  → 四处插桩同样编在核心里，但 春秋 Normal
+→ 推翻"插桩存在就必然报"的普适性结论（我们这台能翻结果，仅限本机环境）
+
+同时确认我们自己的 ext 包装（susfs_hide_uid_filtered_ext）是冗余：
+  · 上游 susfs_is_priority_uid_filtered() 本来就做 app_id = uid % 100000
+  · isolated_hide 关掉后 ext 只剩转发 + 重复取模
+  · susfs.c 里优先级过滤两个函数与上游逐字节相同
+
+改动（工作流 ec2767b1）：
+  · 删除步骤「扩大 uid 过滤范围（多用户归一 + 隔离进程隐藏开关）」
+  · 删除输入 isolated_hide、删除 ext 函数相关代码
+  · 四处调用恢复上游原样：susfs_is_priority_uid_filtered(uid.val)
+  · 计数行/selector/spoof 正则去掉 ext 名字（只匹配上游函数名）
+  · 输入项：ksym_filter / hide_mode / prio_sites / finasu_ref / …
+```
+
