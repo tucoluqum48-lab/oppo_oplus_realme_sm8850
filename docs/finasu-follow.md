@@ -635,3 +635,40 @@ prio_sites=none + UidHide.kpm（25 uid）
 susfs_prio 已加入管理器自愈（assets/kpmscripts + BUNDLED_SCRIPTS）
 ```
 
+---
+
+## 十四、FinaSU v2.1.0 → v2.1.1 跟版记录（2026-12-21/22，补记）
+
+### v2.1.0（33447）
+```
+上游 tag v2.1.0 = 4a9b5d6a（note：标签对象，要 ^{} 解引用才是提交）
+v210-brand = 65a24889（重放 DeepseekSU 改动，versionCode 33442）+ 1e1f19e（改 33447）
+管理器：BakaSU build-fina-manager.yml（finasu_ref=v210-brand, manager_package=ly.deepseek.dsh）
+        run 63 success → DeepseekSU_v2.1.0_33447-release.apk → 已装
+内核：未重建（kernelsu.ko 未变，uapi 7）
+```
+
+### v2.1.1（33448）
+```
+上游 v2.1.1 只多一个提交 19ab34b1「uapi: Restore upstream fastbootd and UID policy ioctl numbers」
+  fastbootd 23；UID policy 24/25（2.0.2~2.1.0 用的是 34/35/36）→ 管理器 2.1.1 必须配 v2.1.1 驱动
+分支：从 v2.1.1 tag 建 v211-brand → git diff --binary v2.1.0 v210-brand | git apply --3way
+      → 112 files → sed 33447→33448 / v2.1.0→v2.1.1 → commit 7656b4c4（推 fork）
+BakaSU 工作流：ksud 源改成 download/v2.1.1/FinaSU_v2.1.1_33448-release.apk（commit a9f8fe5b04）
+管理器：run 64 失败（AGP 9.4.1 插件解析临时失败）→ run 65 success
+        → DeepseekSU_v2.1.1_33448-release.apk（23.3MB）→ pm install -r -d → 33448 / v2.1.1
+内核：fastbuild_finasu.yml run 117（finasu_ref=v2.1.1，其余默认）success
+      artifact AnyKernel3_DeepseekSU_33448_6.12_android16-5-gb2a876903b49-ab14541642-4k.zip
+      21,108,837 B，sha256 d4598e97… → /sdcard/Download/DSHA/ → Kernel Flasher 刷 + 重启
+刷后核对：ksud 2.1.1 (uapi:7)、管理器 33448 v2.1.1、kpm list: UidHide+iohide、
+          /proc 有 susfs_hide_modules、susfs_hide_mounts
+```
+
+### 跟版要点（追加）
+```
+· 重放补丁必须 git diff --binary，否则二进制资产报 "cannot apply binary patch ... without full index line"
+· github.com:443 有时不通：api.github.com + codeload.github.com 可用；
+  git push 可走 git data API（POST blobs→POST trees(base_tree)→POST commits→PATCH ref）
+· BakaSU 构建里 gradle 解析 AGP 偶尔失败 → 直接重新 dispatch
+· 内核日志判据：无 .rej；SUSFS full 28 块（28 文件）；Inline 插桩 12 项全 OK；kpimg d05；Image 40,476,592 B
+```
