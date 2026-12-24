@@ -25,7 +25,7 @@ on:
         description: '保留哪些 PRIO_USER 插桩：all / getpriority / getpriority,setpriority / ioprio_get / ioprio_set / none'
         required: true
         type: string
-        default: 'all'
+        default: 'none'
       finasu_ref:
         description: 'FinaSU 源码 ref（默认 dev：上游发布所在分支，等同最新版；可填精确 tag 如 v2.0.0 固定版本）'
         required: true
