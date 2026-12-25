@@ -378,6 +378,30 @@ jobs:
           echo "ksuver=${KSU_VERSION}" >> $GITHUB_OUTPUT
           echo "FinaSU 集成完成，版本号 ${KSU_VERSION}"
 
+      - name: FinaSU path_hide FUSE dirent 兼容（susfs_is_fuse_dirent_sus_path）
+        run: |
+          set -e
+          cd kernel_workspace
+          PH=./common/drivers/kernelsu/feature/path_hide.c
+          [ -f "$PH" ] || PH=./common/FinaSU/kernel/feature/path_hide.c
+          if [ -f "$PH" ] && grep -q '^extern bool susfs_is_fuse_dirent_sus_path' "$PH"; then
+            python3 - "$PH" <<'PYPH'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8', errors='surrogateescape').read()
+          old = "extern bool susfs_is_fuse_dirent_sus_path(struct super_block *sb, u64 ino);\n"
+          new = ("static bool susfs_is_fuse_dirent_sus_path(struct super_block *sb, u64 ino)\n"
+                 "{\n\t(void)sb;\n\t(void)ino;\n\treturn false;\n}\n")
+          if s.count(old) == 1:
+              open(p, 'w', encoding='utf-8', errors='surrogateescape').write(s.replace(old, new, 1))
+              print('已补齐 path_hide.c 的 susfs_is_fuse_dirent_sus_path 本地实现（static）')
+          else:
+              print('未找到唯一的 extern 声明，跳过 count=%d' % s.count(old))
+          PYPH
+          else
+            echo "path_hide.c 无该 extern 声明（版本已变或上游已修），跳过"
+          fi
+
       - name: 补齐 SUSFS 2.4.0 缺失的 Kconfig 项（FinaSU 线跳过）
         run: |
           echo "FinaSU 正式线：跳过「补齐 SUSFS 2.4.0 缺失的 Kconfig 项」（本线自带）"
